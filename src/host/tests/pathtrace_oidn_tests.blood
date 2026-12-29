@@ -97,6 +97,19 @@ priv fn oidn_lib_available() -> bool needs { std.sys.Env, std.sys.Fs } {
     let env = std.sys.Env.var("BLOODSHOT_OIDN_LIB") ?? ""
     if env.len() > 0 && (std.sys.Fs.exists(env) ?? false) { return true }
     let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.target_os() == 0u8 {
+        if home.len() > 0 {
+            if (std.sys.Fs.exists("$home/.local/opt/oidn/lib/libOpenImageDenoise.so") ?? false) &&
+               (std.sys.Fs.exists("$home/.local/opt/oidn/lib/libOpenImageDenoise_device_cuda.so.2.5.1") ?? false) {
+                return true
+            }
+            if (std.sys.Fs.exists("$home/.local/opt/oidn-2.5.1/lib/libOpenImageDenoise.so") ?? false) &&
+               (std.sys.Fs.exists("$home/.local/opt/oidn-2.5.1/lib/libOpenImageDenoise_device_cuda.so.2.5.1") ?? false) {
+                return true
+            }
+        }
+        return false
+    }
     if home.len() > 0 {
         if std.sys.Fs.exists("$home/.local/opt/oidn/lib/libOpenImageDenoise.dylib") ?? false { return true }
         if std.sys.Fs.exists("$home/.local/opt/oidn-2.5.1/lib/libOpenImageDenoise.dylib") ?? false { return true }
@@ -315,7 +328,7 @@ priv fn oidn_run_child(role: str) -> bool needs { Host, std.sys.Fs } fails { Err
 }
 
 test "bloodshot.gpu: BLOODSHOT_DENOISE=oidn is opt-in, errors cleanly if missing, and denoises on Metal" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 && std.os.target_os() != 0u8 { return }
     provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
         let role = std.sys.Env.var("BLOODSHOT_OIDN_TEST_ROLE") ?? ""
         if role.starts_with("mist_") || role.starts_with("ff_") || role.starts_with("em_") { return }
@@ -482,7 +495,7 @@ test "bloodshot.gpu: BLOODSHOT_DENOISE=oidn is opt-in, errors cleanly if missing
 }
 
 test "bloodshot.gpu: oidn prefilters its guides by itself once a lit medium is in the scene" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 && std.os.target_os() != 0u8 { return }
     provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
         let dir = "target/oidn_mist_test"
         let role = std.sys.Env.var("BLOODSHOT_OIDN_TEST_ROLE") ?? ""
@@ -580,7 +593,7 @@ priv fn strip_center_luma(px: [f32], w: u64) -> f64 {
 }
 
 test "bloodshot.gpu: oidn clamps isolated HDR fireflies, preserves an emissive strip, and replays identically" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 && std.os.target_os() != 0u8 { return }
     provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
         let dir = "target/oidn_ff_test"
         let side = 64u32
@@ -721,7 +734,7 @@ priv fn em_dump_role(dir: str, role: str) needs { Host, std.sys.Fs } fails { Err
 }
 
 test "bloodshot.gpu: oidn bypasses crisp primary-hit emitters without bypassing AA edges or sky media" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 && std.os.target_os() != 0u8 { return }
     provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
         let dir = "target/oidn_em_test"
         let role = std.sys.Env.var("BLOODSHOT_OIDN_TEST_ROLE") ?? ""

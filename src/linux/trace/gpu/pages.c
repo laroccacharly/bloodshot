@@ -9,11 +9,11 @@ static void clear(Table *t) {
   if (t->texture) wgpuTextureRelease(t->texture);
   *t=(Table){0};
 }
-bool pt_reserve(Compute *g,Table *t,bool paged,size_t bytes) {
+bool pt_reserve_usage(Compute *g,Table *t,bool paged,size_t bytes,WGPUBufferUsage extra) {
   if (t->capacity>=bytes && paged==(t->view!=NULL)) return true;
   clear(t);
   if (!paged) {
-    if (!bs_reserve(g,&t->buffer,bytes,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst)) return false;
+    if (!bs_reserve(g,&t->buffer,bytes,WGPUBufferUsage_Storage|WGPUBufferUsage_CopyDst|extra)) return false;
     t->capacity=t->buffer.size;
     return true;
   }
@@ -29,6 +29,9 @@ bool pt_reserve(Compute *g,Table *t,bool paged,size_t bytes) {
   if (!bs_pop(g) || !t->view) { clear(t); return false; }
   t->capacity=16ull*PageWidth*rows;
   return true;
+}
+bool pt_reserve(Compute *g,Table *t,bool paged,size_t bytes) {
+  return pt_reserve_usage(g,t,paged,bytes,0);
 }
 void pt_write(Compute *g,Table *t,size_t offset,const void *data,size_t bytes) {
   if (!t->view) {

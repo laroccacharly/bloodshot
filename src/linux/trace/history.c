@@ -1,11 +1,25 @@
 // Cache raw measurements only, never a recursive blend. The memory ceiling
 // changes the number of re-traces, NOT the set or order of contributors.
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "history.h"
+#include "oidn.h"
+#include "gpu/accel.h"
 #include "../../mac/temporal_packet.h"
 
 static_assert((int)CameraWords==BsHistoryCameraWords && (int)DrawWords==BsHistoryDrawWords);
 #include "maps.h"
 #include <stdio.h>
+#ifndef _WIN32
+#include <time.h>
+static double hist_now_ms(void) {
+  struct timespec ts;
+  return clock_gettime(CLOCK_MONOTONIC,&ts)==0 ? (double)ts.tv_sec*1e3+(double)ts.tv_nsec*1e-6 : 0.0;
+}
+#else
+static double hist_now_ms(void) { return 0.0; }
+#endif
 
 enum { Slots=PriorLimit+1, Capacity=16*Slots, CacheBytes=512<<20 };
 typedef struct History {
@@ -55,7 +69,8 @@ static Slot *lookup(History *h,const float *p,unsigned age,Slot *fallback,bool *
   h->used[choice]=++h->clock;
   return &h->slots[choice];
 }
-static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool *has_matte,bool *has_groups) {
+static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool *has_matte,bool *has_groups,
+                          double *guide_ms,double *raw_ms,double *filter_ms) {
   size_t n=(size_t)e.width*e.height;
   if (!slot->key) {
     slot->key=malloc(4ull*s->stride);
@@ -66,6 +81,8 @@ static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool
       discard(slot); return "cannot allocate Scene3D temporal slot";
     }
   }
+  const bool log_info=guide_ms!=NULL;
+  double t0=log_info ? hist_now_ms() : 0.0;
   const float *p=e.world->c;
   slot->lens=pt_lens(p,.5f);
   e.lens=pt_lens(p,0);
@@ -83,17 +100,32 @@ static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool
     }
   }
   uint32_t *budget=h->budget;
-  for (unsigned y=0;y<e.height;y++)
-    for (unsigned x=0;x<e.width;x++)
-    budget[y*e.width+x]=pt_pixel_budget(&e,x,y);
+  if (p[BS_CAM_OPAQUE_SPP]==0.f && p[BS_CAM_EDGE_BUDGET]==0.f) {
+    uint32_t spp=(uint32_t)p[BS_CAM_SPP];
+    for (size_t j=0;j<n;j++) budget[j]=spp;
+  } else {
+    for (unsigned y=0;y<e.height;y++)
+      for (unsigned x=0;x<e.width;x++)
+      budget[y*e.width+x]=pt_pixel_budget(&e,x,y);
+  }
   e.budget=budget;
+  double t1=log_info ? hist_now_ms() : 0.0;
   const char *err=pt_raw(s,&e);
   if (err) { discard(slot); return err; }
+  double t2=log_info ? hist_now_ms() : 0.0;
   if (has_matte) *has_matte=e.has_matte;
   if (has_groups) *has_groups=e.has_groups;
-  // A tight spatial prefilter of this exposure only. Filtering the blend
-  // instead can leak stale illumination into a newly uncovered pixel.
-  pt_filter(&e,tmp);
+  if (pt_oidn_enabled()) {
+    // Combine split lobes without running CPU à-trous; OIDN denoises once after temporal merge.
+    if (e.has_glossy && e.glossy)
+      for (size_t j=0;j<n;j++) e.output[j]+=e.glossy[j];
+  } else {
+    // A tight spatial prefilter of this exposure only. Filtering the blend
+    // instead can leak stale illumination into a newly uncovered pixel.
+    pt_filter(&e,tmp);
+  }
+  double t3=log_info ? hist_now_ms() : 0.0;
+  if (log_info) { *guide_ms+=t1-t0; *raw_ms+=t2-t1; *filter_ms+=t3-t2; }
   for (size_t j=0;j<n;j++) {
     V4 v=slot->raw[j];
     if (!finite3(v.xyz) || !isfinite(v.w)) { discard(slot); return "non-finite Scene3D history"; }
@@ -112,6 +144,8 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
   const char *select=getenv("BLOODSHOT_TRACE");
   unsigned mode=!select || !strcmp(select,"auto") ? 0 : !strcmp(select,"cpu") ? 1 :
                 !strcmp(select,"wgpu") ? 2 : 3;
+  if (pt_oidn_enabled()) mode|=4u;
+  mode|=(pt_accel_mode()<<3u);
   uint64_t me_ver=pt_mat_ext_version(s->mat_ext)^(pt_spheres_version(s->spheres)*0x9e3779b97f4a7c15ull)^(pt_mediums_version(s->mediums)*0xbf58476d1ce4e5b9ull);
   if (s->spheres) count=0;
   if (h->vertices!=s->bank.version || h->images!=s->maps->version || h->mat_ext!=me_ver || h->stride!=s->stride ||
@@ -134,6 +168,8 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
     h->span=lo(Slots,h->limit);
     h->clock=1;
   }
+  const bool log_info=getenv("BLOODSHOT_GPU_INFO")!=NULL;
+  double guide_ms=0.0,raw_ms=0.0,filter_ms=0.0,proj_ms=0.0;
   Slot now={0},prior={0};
   bool hit;
   Slot *source=lookup(h,p,0,&now,&hit);
@@ -141,7 +177,8 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
   const char *err=NULL;
   unsigned hits=0,reads=0;
   if (hit && !e->media && !e->matte && !e->groups) hits++;
-  else if ((err=record(s,h,*e,tmp,source,&e->has_matte,&e->has_groups))) goto done;
+  else if ((err=record(s,h,*e,tmp,source,&e->has_matte,&e->has_groups,
+                       log_info ? &guide_ms : NULL,log_info ? &raw_ms : NULL,log_info ? &filter_ms : NULL))) goto done;
   reads++;
   memcpy(e->output,source->raw,n*sizeof(V4));
   if (e->guide) memcpy(e->guide,source->guide,n*sizeof(Guide));
@@ -169,8 +206,11 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
     m.past=&w;
     m.prior=lookup(h,past,age,&prior,&hit);
     if (hit) hits++;
-    else err=record(s,h,old,tmp,m.prior,NULL,NULL);
+    else err=record(s,h,old,tmp,m.prior,NULL,NULL,
+                    log_info ? &guide_ms : NULL,log_info ? &raw_ms : NULL,log_info ? &filter_ms : NULL);
+    double tp0=log_info ? hist_now_ms() : 0.0;
     if (!err) bs_rows(e->height,pt_project_row,&m);
+    if (log_info) proj_ms+=hist_now_ms()-tp0;
     pt_release(&w);
     if (err) goto done;
     reads++;
@@ -181,8 +221,9 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
   }
 done:
   discard(&now); discard(&prior);
-  if (!err && getenv("BLOODSHOT_GPU_INFO"))
-    fprintf(stderr,"trace: temporal f%u %u prior, %u/%u hits, %zu B/slot, %u resident limit\n",
-            frame,count,hits,reads,bytes,h->limit);
+  if (!err && log_info)
+    fprintf(stderr,"trace: temporal f%u %u prior, %u/%u hits, %zu B/slot, %u resident limit "
+            "(guide=%.1f, raw=%.1f, filter=%.1f, project=%.1f ms)\n",
+            frame,count,hits,reads,bytes,h->limit,guide_ms,raw_ms,filter_ms,proj_ms);
   return err;
 }

@@ -47,13 +47,22 @@ const char *pt_raw(Scene *s,Exposure *e) {
   }
   return err;
 }
+static inline double pt_render_now_ms(void) {
+#ifndef _WIN32
+  struct timespec ts;
+  return clock_gettime(CLOCK_MONOTONIC,&ts)==0 ? (double)ts.tv_sec*1e3+(double)ts.tv_nsec*1e-6 : 0.0;
+#else
+  return 0.0;
+#endif
+}
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out) {
   if (!w || !h || (uint64_t)w*h>33554432 || !out) return "invalid Scene3D dimensions";
-  // Match macOS bs_trace_oidn_enabled(): only literal "oidn" selects OIDN, and
-  // it applies at denoise_passes == 0 as well as > 0.
-  const char *denoise=getenv("BLOODSHOT_DENOISE");
-  if (denoise && strcmp(denoise,"oidn")==0)
-    return "BLOODSHOT_DENOISE=oidn is not supported on this platform (requires the Metal backend)";
+  const bool use_oidn=pt_oidn_enabled();
+#ifdef _WIN32
+  if (use_oidn) return "BLOODSHOT_DENOISE=oidn is not supported on this platform";
+#endif
+  const bool log_info=getenv("BLOODSHOT_GPU_INFO")!=NULL;
+  double rt0=log_info ? pt_render_now_ms() : 0.0;
   const float *c=s->packet;
   if (s->fire) {
     bool active=false;
@@ -73,8 +82,9 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (!error) error=pt_aov_begin(&aov,(unsigned)c[BS_CAM_DENOISE_PASSES],w,h);
   if (error) goto done;
   bool need_denoise=c[BS_CAM_DENOISE_PASSES]!=0;
-  bool filter_here=need_denoise && !c[BS_CAM_HISTORY_COUNT];
-  bool need_guide=filter_here || s->reveal.mode!=0u || (aov.mask&PtAovGuides)!=0;
+  bool filter_here=need_denoise && !c[BS_CAM_HISTORY_COUNT] && !use_oidn;
+  bool need_split=need_denoise && (!use_oidn || (aov.mask&PtAovDefault)!=0);
+  bool need_guide=filter_here || use_oidn || s->reveal.mode!=0u || (aov.mask&PtAovGuides)!=0;
   bool need_media=(aov.mask&PtAovMedia)!=0;
   bool need_matte=(aov.mask&PtAovMatte)!=0;
   bool need_groups=(aov.mask&PtAovLightGroups)!=0;
@@ -88,7 +98,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
       if (pg) ps->guide=pg;
       e.guide=pg;
     }
-    if (need_denoise) {
+    if (need_split) {
       void *pg=plate_grow(ps->glossy,&ps->glossy_cap,sizeof(V4)*n);
       if (pg) ps->glossy=pg;
       e.glossy=pg;
@@ -99,12 +109,12 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   } else {
     e.output=malloc(sizeof(V4)*n);
     if (need_guide) e.guide=malloc(sizeof(Guide)*n);
-    if (need_denoise) { e.glossy=malloc(sizeof(V4)*n); tmp=malloc(sizeof(V4)*2*n); }
+    if (need_split) { e.glossy=malloc(sizeof(V4)*n); tmp=malloc(sizeof(V4)*2*n); }
   }
   if (need_media) e.media=malloc(sizeof(PtMedia)*n);
   if (need_matte) e.matte=malloc(sizeof(V)*n);
   if (need_groups) e.groups=malloc(sizeof(PtLightGroups)*n);
-  if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_matte && !e.matte) || (need_groups && !e.groups) || (need_denoise && (!e.glossy || !tmp))) {
+  if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_matte && !e.matte) || (need_groups && !e.groups) || (need_split && (!e.glossy || !tmp))) {
     error="Scene3D plate allocation failed"; goto done;
   }
   bool need_ggx=false,need_aniso=false;
@@ -130,20 +140,38 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
   e.lens=pt_lens(c,0);
   plate_resolve_roi(&e,&world,c);
+  double rt1=log_info ? pt_render_now_ms() : 0.0;
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
+  double rt2=log_info ? pt_render_now_ms() : 0.0;
   uint32_t tick=(uint32_t)c[BS_CAM_SAMPLE_TICK];
   if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
-  if (filter_here) pt_filter(&e,tmp);
-  if ((error=pt_photons(&e))) goto done;
-  if ((error=pt_shafts(&e))) goto done;
+  if (use_oidn) {
+    if ((error=pt_photons(&e))) goto done;
+    bool mist=pt_mediums_is_lit(world.mediums) || world.fire!=NULL;
+    float min_spp=c[BS_CAM_OPAQUE_SPP]>0 ? lo(c[BS_CAM_SPP],c[BS_CAM_OPAQUE_SPP]) : c[BS_CAM_SPP];
+    if (c[BS_CAM_ADAPTIVE_ERROR]>0) min_spp=lo(min_spp,c[BS_CAM_MIN_SPP]);
+    bool allow_bypass=min_spp>=2.f && !mist && !world.med_tlas_nulls && !world.med_analytic;
+    if ((error=pt_oidn_denoise(&e,mist,allow_bypass))) goto done;
+    if ((error=pt_shafts(&e))) goto done;
+  } else {
+    if (filter_here) pt_filter(&e,tmp);
+    if ((error=pt_photons(&e))) goto done;
+    if ((error=pt_shafts(&e))) goto done;
+  }
   if ((aov.mask&(PtAovMedia|PtAovMatte|PtAovLightGroups)) && (error=pt_aov_write(&aov,PtAovMedia|PtAovMatte|PtAovLightGroups,&e,tick))) goto done;
   if (s->reveal.mode) pt_reveal_apply(&e,&s->reveal);
+  double rt3=log_info ? pt_render_now_ms() : 0.0;
   for (size_t j=0;j<n;j++) {
     V4 v=e.output[j];
     if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }
     for (int k=0;k<4;k++)
       out[4*j+k]=bound(v[k],0,65000);
+  }
+  if (log_info) {
+    double rt4=pt_render_now_ms();
+    fprintf(stderr,"trace: plate %ux%u total=%.1f ms (setup=%.1f, trace=%.1f, post=%.1f, copy=%.1f)\n",
+            w,h,rt4-rt0,rt1-rt0,rt2-rt1,rt3-rt2,rt4-rt3);
   }
 done:
   free(e.media);

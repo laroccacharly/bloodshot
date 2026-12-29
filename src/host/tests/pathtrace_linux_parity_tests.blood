@@ -468,7 +468,9 @@ test "bloodshot.gpu: BLOODSHOT_DENOISE=oidn is rejected off macOS while unset, a
         std.sys.Fs.make_dir_all(dir)?
         defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
 
-        spawn_denoise_env_child("oidn", .Some("oidn"), "")?
+        if std.os.target_os() == 2u8 {
+            spawn_denoise_env_child("oidn", .Some("oidn"), "")?
+        }
         spawn_denoise_env_child("unset", .None, "$dir/unset.bin")?
         spawn_denoise_env_child("empty", .Some(""), "$dir/empty.bin")?
         spawn_denoise_env_child("auto", .Some("auto"), "$dir/auto.bin")?

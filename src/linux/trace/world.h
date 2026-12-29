@@ -10,7 +10,7 @@
 enum { TreeDepth=44, CameraWords=BS_CAM_WORDS, DrawWords=BS_DRAW_WORDS, PriorLimit=BS_CAM_MAX_HISTORY, MotionBit=BS_SPAN_MOVING,
        PaintBit=BS_SPAN_PAINT, GroomBit=BS_SPAN_GROOM, CountMask=BS_SPAN_COUNT_MASK,
        Primary=1, Shadow=2, Indirect=4, NearestShadow=Shadow|256, SkipNullMedium=512,
-       Generic=2, White=4, Wide=8 };
+       Generic=2, White=4, Wide=8, NoSplit=16 };
 typedef union {
   float values[DrawWords];
   struct {
@@ -229,6 +229,7 @@ void pt_mediums_reset(Scene *s);
 void pt_mediums_commit(Scene *s);
 const char *pt_mediums_stage(const uint32_t *mediums,uint64_t nmed);
 uint64_t pt_mediums_version(const struct PtMediums *m);
+bool pt_mediums_is_lit(const struct PtMediums *m);
 const char *pt_mediums_attach(World *w,const Scene *s);
 bool pt_material_validate(const Material *m,char *reason,size_t cap);
 const char *pt_spheres_pending(const float *spheres,uint64_t ns,const uint32_t *ext,uint64_t ne,

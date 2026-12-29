@@ -56,7 +56,10 @@ static void vk_denoise_free(Vulkan *v, VkDenoise *dn) {
   *dn = (VkDenoise){0};
 }
 
+#include "../oidn.h"
+
 static bool vk_denoise_eligible(const Vulkan *v, const Exposure *e, unsigned samples) {
+  if (pt_oidn_enabled()) return false;
   const float *c = e->world->c;
   if (!(c[BS_CAM_DENOISE_PASSES] > 0.f)) return false;
   unsigned passes = (unsigned)c[BS_CAM_DENOISE_PASSES];

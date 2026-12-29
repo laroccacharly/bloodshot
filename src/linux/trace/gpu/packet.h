@@ -23,7 +23,9 @@ typedef struct TraceBuffers {
   uint64_t bank_version,maps_version;
   int sky;
   uint32_t *roots;
+  uint32_t *mesh_words;
   size_t node_count,index_count,pose_word;
+  struct PtAccel *accel;
 } TraceBuffers;
 
 // Exact counts include the cached prefix and each posed mesh instance.
@@ -36,6 +38,7 @@ typedef struct {
 
 #pragma GCC visibility push(hidden)
 bool pt_reserve(Compute *g,Table *table,bool paged,size_t bytes);
+bool pt_reserve_usage(Compute *g,Table *table,bool paged,size_t bytes,WGPUBufferUsage extra);
 void pt_write(Compute *g,Table *table,size_t offset,const void *data,size_t bytes);
 size_t pt_clusters(const World *w,Batch *batch);
 const char *pt_volume(Compute *g,TraceBuffers *b,const World *w,Batch *packet,Extras *extra);

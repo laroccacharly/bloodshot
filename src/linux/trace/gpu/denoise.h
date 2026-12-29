@@ -97,8 +97,11 @@ static size_t pt_denoise_bytes(const PtDenoise *dn) {
          dn->status.size + dn->status_read.size + dn->pack_params.size + dn->params.size;
 }
 
+#include "../oidn.h"
+
 static bool pt_denoise_eligible(const Exposure *e, unsigned count,
                                 const WGPULimits *limits, bool have_limits) {
+  if (pt_oidn_enabled()) return false;
   const float *c = e->world->c;
   unsigned passes = (unsigned)c[BS_CAM_DENOISE_PASSES];
   if (!passes || passes > 6u || !count || !e->glossy || e->budget || c[BS_CAM_HISTORY_COUNT])

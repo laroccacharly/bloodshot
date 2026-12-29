@@ -143,7 +143,7 @@ fn alphaCovered(id:u32,delta:u32,i0:u32,i1:u32,i2:u32,tri:u32,u:f32,b:f32,bindin
     if(m.optic.w>0.) {return alpha>=m.optic.w;}
     return alpha>number(hash32(rkey^hash32(id+0x1cc3u)^hash32(tri+0x2351u)));
 }
-fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
+fn traverseSw(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
     var h=Hit(end,vec2f(0),none,none);
     let inv=inverseDirection(r.d);
     var rkey=0u;

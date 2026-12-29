@@ -269,8 +269,14 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   if (replace) {
     b->bank_version=0;
     uint32_t *roots=realloc(b->roots,meshes*4);
-    if (!roots) return "cannot allocate mesh roots";
+    uint32_t *mwords=realloc(b->mesh_words,meshes*4);
+    if (!roots || !mwords) {
+      if (roots) b->roots=roots;
+      if (mwords) b->mesh_words=mwords;
+      return "cannot allocate mesh roots";
+    }
     b->roots=roots;
+    b->mesh_words=mwords;
     const Mesh *last=bank->meshes+meshes-1;
     size_t n=last->span.length/3;
     if (n && n<=512 && meshes>1) {
@@ -279,8 +285,12 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
       nodes=with_slack(nodes,extra*sizeof(Node),limit);
       words=with_slack(words,aligned(extra/2)*4,limit);
     }
+    WGPUBufferUsage vextra=0;
+#ifdef WGPU_NATIVE_HAS_RAY_QUERY
+    if (g->ray_query && !p->paged) vextra=WGPUBufferUsage_BlasInput;
+#endif
     if (!pt_reserve(g,&b->nodes,p->paged,nodes) || !pt_reserve(g,&b->indices,p->paged,words) ||
-        !pt_reserve(g,&b->vertices,p->paged,vertices)) return "cannot reserve Scene3D geometry";
+        !pt_reserve_usage(g,&b->vertices,p->paged,vertices,vextra)) return "cannot reserve Scene3D geometry";
   } else if (first==meshes) {
     s.base=b->node_count;
     s.offset=b->index_count;
@@ -310,6 +320,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
         b->pose_word=s.offset+s.nw;
       }
       b->roots[j]=s.base+s.nn;
+      b->mesh_words[j]=(uint32_t)(s.offset+s.nw);
       if (mesh->tree.used) append(&s,&mesh->tree,bank,&mesh->span);
     }
     b->node_count=s.base+s.nn;

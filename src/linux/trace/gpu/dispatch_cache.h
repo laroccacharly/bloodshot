@@ -10,9 +10,12 @@ enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64,
        HoldoutOn=1048576, EnvLinearOn=2097152, PrioOn=4194304,
        Paged=8388608, FireOn=16777216, MediaOn=33554432, MediumOn=67108864,
        MedAnalyticOn=134217728, MedTlasOn=268435456, MedLitOn=536870912, Cache=12 };
+#define RqOn (1ull<<30)
+#define RqSlices (1ull<<31)
+#define RqExact (1ull<<32)
 typedef struct {
   uint64_t used;
-  unsigned key;
+  uint64_t key;
   WGPUComputePipeline path,seed,bake;
 } Kernels;
 typedef struct {
@@ -22,6 +25,8 @@ typedef struct {
   Storage tables;
   PtDenoise denoise;
   PtShafts shafts;
+  unsigned pace_w,pace_max_rows,pace_max_spp,pace_rows,pace_spp;
+  uint64_t pace_key;
 } SharedCache;
 static pthread_once_t cache_once=PTHREAD_ONCE_INIT;
 static pthread_key_t cache_key;
@@ -38,6 +43,8 @@ static void cache_clear(SharedCache *sc) {
   pt_shafts_clear(&sc->shafts);
   sc->device=NULL;
   sc->stamp=0;
+  sc->pace_w=sc->pace_max_rows=sc->pace_max_spp=sc->pace_rows=sc->pace_spp=0;
+  sc->pace_key=0;
 }
 static void cache_drop(void *ptr) {
   SharedCache *sc=ptr;
@@ -104,10 +111,10 @@ static void dispatch_release_tls(void) {
 }
 #endif
 
-static unsigned capability(const Exposure *e) {
+static uint64_t capability(const Exposure *e) {
   const World *w=e->world;
   const float *c=w->c;
-  unsigned key=0;
+  uint64_t key=0;
   if (c[BS_CAM_DI_CANDIDATES]) key|=DiOn;
   if (c[BS_CAM_PROBE_ITERS]) key|=GridOn;
   if (w->mists || w->contact_range || w->fog0.x>0.f) key|=LocalOn;
@@ -177,7 +184,7 @@ static unsigned capability(const Exposure *e) {
 static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
     "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa","Alpha","Dispersion","Holdout","EnvLinear","Prio"};
 static_assert((1u<<(sizeof wgsl_flags/sizeof wgsl_flags[0]))==Paged,"wgsl_flags must match Paged");
-static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool bake) {
+static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool bake) {
   Kernels *p=sc->cache;
   for (unsigned i=0;i<Cache;i++) {
     Kernels *k=sc->cache+i;
@@ -194,9 +201,18 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
+    const char *rq_hdr=(key&RqSlices)
+        ? "const hasRqSlices=true;\nconst hasRqExact=false;\n@group(0) @binding(14) var moverTlas:acceleration_structure;\nfn rqTraceMover(r:Ray,org:vec3f,t:f32,mask:u32,start:f32,end:f32,flags:u32,cmask:u32)->Hit {return rqTraceOne(moverTlas,r,org,t,mask,start,end,flags,cmask);}\n"
+        : (key&RqExact)
+        ? "const hasRqSlices=false;\nconst hasRqExact=true;\nfn rqTraceMover(r:Ray,org:vec3f,t:f32,mask:u32,start:f32,end:f32,flags:u32,cmask:u32)->Hit {return Hit(end,vec2f(0),none,none);}\n"
+        : (key&RqOn)
+        ? "const hasRqSlices=false;\nconst hasRqExact=false;\nfn rqTraceMover(r:Ray,org:vec3f,t:f32,mask:u32,start:f32,end:f32,flags:u32,cmask:u32)->Hit {return Hit(end,vec2f(0),none,none);}\n"
+        : "";
     const char *header=key&Paged ? pages : tables;
     const char *med=key&MediumOn ? medium_wgsl : medium_stub;
-    size_t medlen=(key&MediumOn ? sizeof medium_wgsl : sizeof medium_stub);
+    size_t medlen=(key&MediumOn ? sizeof medium_wgsl : sizeof medium_stub)-1u;
+    const char *rq_enable=key&RqOn ? "enable wgpu_ray_query;\n" : "";
+    const char *trav=key&RqOn ? rq_traverse : sw_traverse;
     char med_cfg[128]="";
     size_t mclen=0;
     if (key&MediumOn) {
@@ -208,28 +224,30 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
       if (mc<0 || (size_t)mc>=sizeof med_cfg) return NULL;
       mclen=(size_t)mc;
     }
-    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
-    char *source=malloc(1024+tlen+mlen+mclen+hlen+(sizeof kernels-1u)+medlen);
+    size_t elen=strlen(rq_enable),tlen=strlen(thermal),mlen=strlen(media_hdr),rlen=strlen(rq_hdr),hlen=strlen(header),trlen=strlen(trav);
+    char *source=malloc(1024+elen+tlen+mlen+mclen+hlen+(sizeof kernels-1u)+medlen+trlen+rlen+1u);
     if (!source) return NULL;
+    size_t pos=0;
+    if (elen) { memcpy(source,rq_enable,elen); pos=elen; }
     int n=0;
     for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
-      int written=snprintf(source+n,1024-n,"const has%s=%s;\n",wgsl_flags[i],key&(1u<<i) ? "true" : "false");
+      int written=snprintf(source+pos+n,1024-n,"const has%s=%s;\n",wgsl_flags[i],key&(1ull<<i) ? "true" : "false");
       if (written<0 || n+written>=1024) { free(source); return NULL; }
       n+=written;
     }
-    size_t pos=(size_t)n;
-    memcpy(source+pos,thermal,tlen);
-    pos+=tlen;
-    memcpy(source+pos,media_hdr,mlen);
-    pos+=mlen;
+    pos+=(size_t)n;
+    memcpy(source+pos,thermal,tlen); pos+=tlen;
+    memcpy(source+pos,media_hdr,mlen); pos+=mlen;
     if (mclen) { memcpy(source+pos,med_cfg,mclen); pos+=mclen; }
-    memcpy(source+pos,header,hlen);
-    pos+=hlen;
-    memcpy(source+pos,kernels,sizeof kernels-1u);
-    memcpy(source+pos+(sizeof kernels-1u),med,medlen);
-    bool ok=(p->path || (p->path=bs_wgsl(g,source,"trace"))!=NULL) &&
-            (!seed || p->seed || (p->seed=bs_wgsl(g,source,"seed"))!=NULL) &&
-            (!bake || p->bake || (p->bake=bs_wgsl(g,source,"bake"))!=NULL);
+    memcpy(source+pos,header,hlen); pos+=hlen;
+    memcpy(source+pos,kernels,sizeof kernels-1u); pos+=sizeof kernels-1u;
+    memcpy(source+pos,med,medlen); pos+=medlen;
+    memcpy(source+pos,trav,trlen); pos+=trlen;
+    memcpy(source+pos,rq_hdr,rlen+1u);
+    WGPUComputePipeline (*build)(Compute *,const char *,const char *)=(key&RqOn) ? bs_wgsl_trusted : bs_wgsl;
+    bool ok=(p->path || (p->path=build(g,source,"trace"))!=NULL) &&
+            (!seed || p->seed || (p->seed=build(g,source,"seed"))!=NULL) &&
+            (!bake || p->bake || (p->bake=build(g,source,"bake"))!=NULL);
     free(source);
     if (!ok) return NULL;
   }

@@ -229,12 +229,21 @@ Compute *bs_compute(void) {
     if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"compute: %s\n",g->adapter);
   } else g->software=true;
   WGPUDeviceDescriptor dd=WGPU_DEVICE_DESCRIPTOR_INIT;
+#ifdef WGPU_NATIVE_HAS_RAY_QUERY
+  WGPUFeatureName rq_feat=(WGPUFeatureName)WGPUNativeFeature_RayQuery;
+  bool want_rq=!g->software && wgpuAdapterHasFeature(w.adapter,rq_feat);
+  if (want_rq) {
+    dd.requiredFeatureCount=1;
+    dd.requiredFeatures=&rq_feat;
+  }
+#endif
   WGPULimits supported=WGPU_LIMITS_INIT,required=WGPU_LIMITS_INIT;
   if (wgpuAdapterGetLimits(w.adapter,&supported)==WGPUStatus_Success) {
+    bool set_lim=false;
     uint32_t want=bs_clamp_max_texture_2d(supported.maxTextureDimension2D);
     if (want>BS_COMPUTE_BASE_TEXTURE_2D) {
       required.maxTextureDimension2D=want;
-      dd.requiredLimits=&required;
+      set_lim=true;
     }
     uint64_t want_storage=bs_clamp_max_storage_bytes(supported.maxStorageBufferBindingSize,
                                                      supported.maxBufferSize);
@@ -244,8 +253,15 @@ Compute *bs_compute(void) {
       // smaller value lowers the device limit in wgpu-native.
       if (want_storage>BS_COMPUTE_BASE_BUFFER_BYTES)
         required.maxBufferSize=want_storage;
-      dd.requiredLimits=&required;
+      set_lim=true;
     }
+#ifdef WGPU_NATIVE_HAS_RAY_QUERY
+    if (want_rq && supported.maxStorageBuffersPerShaderStage>=10u) {
+      required.maxStorageBuffersPerShaderStage=10u;
+      set_lim=true;
+    }
+#endif
+    if (set_lim) dd.requiredLimits=&required;
   }
   dd.deviceLostCallbackInfo.mode=WGPUCallbackMode_AllowSpontaneous;
   dd.deviceLostCallbackInfo.callback=device_lost;
@@ -263,6 +279,12 @@ Compute *bs_compute(void) {
       wgpuDeviceRelease(g->device);
       g->device=NULL;
       strcpy(g->error,"cannot create Vulkan compute queue");
+    } else {
+#ifdef WGPU_NATIVE_HAS_RAY_QUERY
+      g->ray_query=want_rq;
+      if (want_rq && getenv("BLOODSHOT_GPU_INFO"))
+        fprintf(stderr,"compute: hardware ray_query enabled\n");
+#endif
     }
   }
 done:
@@ -346,6 +368,32 @@ WGPUComputePipeline bs_wgsl(Compute *gpu,const char *source,const char *entry) {
   WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
   md.nextInChain=&wgsl.chain;
   return bs_pipeline(gpu,&md,entry);
+}
+WGPUComputePipeline bs_wgsl_trusted(Compute *gpu,const char *source,const char *entry) {
+#ifdef WGPU_NATIVE_HAS_RAY_QUERY
+  if (!gpu || !gpu->device || is_lost(gpu)) return NULL;
+  WGPUShaderSourceWGSL wgsl=WGPU_SHADER_SOURCE_WGSL_INIT;
+  wgsl.code=(WGPUStringView){source,strlen(source)};
+  WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+  md.nextInChain=&wgsl.chain;
+  // Disable ray-query initialization tracking while retaining bounds checks and
+  // loop bounding; cuts hardware-traced exposure time significantly on NVIDIA.
+  WGPUShaderRuntimeChecks checks=WGPUShaderRuntimeChecks_BoundsChecks|
+                                 WGPUShaderRuntimeChecks_ForceLoopBounding;
+  bs_push(gpu);
+  WGPUShaderModule m=wgpuDeviceCreateShaderModuleTrusted(gpu->device,&md,checks);
+  if (!bs_pop(gpu) || !m) { if (m) wgpuShaderModuleRelease(m); return NULL; }
+  WGPUComputePipelineDescriptor pd=WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+  pd.compute.module=m;
+  if (entry) pd.compute.entryPoint=(WGPUStringView){entry,strlen(entry)};
+  bs_push(gpu);
+  WGPUComputePipeline pipe=wgpuDeviceCreateComputePipeline(gpu->device,&pd);
+  wgpuShaderModuleRelease(m);
+  if (!bs_pop(gpu)) { if (pipe) wgpuComputePipelineRelease(pipe); return NULL; }
+  return pipe;
+#else
+  return bs_wgsl(gpu,source,entry);
+#endif
 }
 void bs_release(Storage *b) {
   if (b->handle) wgpuBufferRelease(b->handle);

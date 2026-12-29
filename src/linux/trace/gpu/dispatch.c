@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "packet.h"
+#include "accel.h"
 #include "tile_policy.h"
 #include "denoise.h"
 #include "shafts.h"
@@ -37,6 +38,12 @@ static const char medium_wgsl[]={
 ,0};
 static const char medium_stub[]={
 #embed "medium_stub.wgsl.inc"
+,0};
+static const char sw_traverse[]={
+#embed "sw_traverse.wgsl.inc"
+,0};
+static const char rq_traverse[]={
+#embed "accel.wgsl.inc"
 ,0};
 static const char kernels[]={
 #embed "film.wgsl.inc"
@@ -125,13 +132,51 @@ static const char *report_incomplete_tile(Compute *g,unsigned tile_y,unsigned wi
   pt_format_incomplete_tile(tile_err,sizeof tile_err,tile_y,width,local_idx,samples,count);
   return tile_err;
 }
-static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
+typedef struct {
+  const Pixel *out;
+  Exposure *e;
+  size_t size,offset,media_plane;
+  unsigned y0,rows,count;
+  bool split,media;
+  atomic_size_t bad_j;
+} UnpackJob;
+static void unpack_row(void *ctx,unsigned r) {
+  UnpackJob *u=ctx;
+  Exposure *e=u->e;
+  unsigned w=e->width;
+  size_t row_off=(size_t)r*w;
+  for (unsigned x=0;x<w;x++) {
+    size_t j=row_off+x;
+    const Pixel *p=u->out+j;
+    if (!p->samples || p->samples>u->count) {
+      size_t prev=atomic_load_explicit(&u->bad_j,memory_order_relaxed);
+      while (j<prev && !atomic_compare_exchange_weak_explicit(&u->bad_j,&prev,j,memory_order_relaxed,memory_order_relaxed)) {}
+      return;
+    }
+    if (u->split) {
+      if (e->glossy) { e->output[u->offset+j]=p->total; e->glossy[u->offset+j]=u->out[u->size+j].total; }
+      else e->output[u->offset+j]=p->total+u->out[u->size+j].total;
+    } else e->output[u->offset+j]=p->total;
+    if (u->media) {
+      const Pixel *mp=u->out+u->media_plane*u->size+j;
+      e->media[u->offset+j]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
+    }
+    if (e->budget) {
+      Guide *guide=e->guide+u->offset+j;
+      if (guide->id!=p->id) { guide->id=UINT32_MAX-1; guide->tint=rgb(1); }
+    } else if (e->guide) e->guide[u->offset+j]=(Guide){.normal=p->normal_z.xyz,.tint=p->tint_rough.xyz,
+                 .local=rgb(0),.z=p->normal_z.w,.rough=p->tint_rough.w,.id=p->id,.second=p->second};
+  }
+}
+static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
                          const Layout *layout,bool reveal_active) {
   const float *c=e->world->c;
   unsigned passes=(unsigned)c[BS_CAM_PROBE_ITERS];
   SharedCache *sc=cache_get(g->device);
   Kernels *psos=sc ? compile(g,sc,key,c[BS_CAM_DI_CANDIDATES] && (e->world->light_count || e->world->dome),passes>0) : NULL;
   if (!psos) return "cannot initialize wgpu tracer";
+  const bool log_info=getenv("BLOODSHOT_GPU_INFO")!=NULL;
+  double t_pack0=log_info ? now_ms() : 0.0;
   Batch packet={.width=e->width,.height=e->height,.mode=e->control,.panes=e->world->panes};
   bs_push(g);
   const char *err=pt_pack(g,b,e->world,layout,&packet);
@@ -140,6 +185,8 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     return "cannot upload wgpu trace tables";
   }
   if (err) return err;
+  double pack_ms=log_info ? now_ms()-t_pack0 : 0.0;
+  double seed_ms=0.0,path_ms=0.0,read_ms=0.0,unpack_ms=0.0;
   unsigned count=(unsigned)e->world->c[BS_CAM_SPP];
   const World *w=e->world;
   if (c[BS_CAM_HISTORY_COUNT] || w->stellar) count=hi(count,c[BS_CAM_EDGE_BUDGET]);
@@ -151,9 +198,25 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   // Bound the command workload as well as storage. A chunk resumes the
   // exact previous sums in increasing Sobol order, independent of tiling.
   unsigned max_rows=0,max_group=0;
-  pt_tile_budget(e->width,layout->rows,pt_adapter_is_integrated(g->adapter),&max_rows,&max_group);
+  bool integrated=pt_adapter_is_integrated(g->adapter);
+  pt_tile_budget(e->width,layout->rows,integrated,&max_rows,&max_group);
+  unsigned cap_spp=count && count<max_group ? count : max_group;
   PtBatchPacer pacer;
-  pt_pacer_init(&pacer,e->width,max_rows,count && count<max_group ? count : max_group,g->software);
+  pt_pacer_init(&pacer,e->width,max_rows,cap_spp,g->software);
+  if (pacer.adaptive && !integrated) {
+    if (sc->pace_w==e->width && sc->pace_max_rows==max_rows &&
+        sc->pace_max_spp==cap_spp && sc->pace_key==key &&
+        sc->pace_rows>=pacer.min_rows && sc->pace_spp>=1u) {
+      pacer.rows=sc->pace_rows<pacer.max_rows ? sc->pace_rows : pacer.max_rows;
+      pacer.spp=sc->pace_spp<pacer.max_spp ? sc->pace_spp : pacer.max_spp;
+    } else if (key&RqOn) {
+      // Hardware ray-query batches are ~5-8x faster; start with a larger safe probe.
+      unsigned rq_rows=pt_align_rows(pacer.max_rows/2u,pacer.min_rows,pacer.max_rows);
+      unsigned rq_spp=cap_spp>=8u ? 8u : cap_spp;
+      if (rq_rows>pacer.rows) pacer.rows=rq_rows;
+      if (rq_spp>pacer.spp) pacer.spp=rq_spp;
+    }
+  }
   // Reserve a full interior tile including both halos before writing the
   // probe lattice: a later reallocation would discard the first tile's bake.
   packet.rows=max_rows;
@@ -164,9 +227,18 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   Extras extra={0};
   err=pt_volume(g,b,w,&packet,&extra);
   if (err) return err;
+  double accel_ms=0.0;
+  unsigned rq_static=0,rq_movers=0,rq_slices=0;
+  if (key&RqOn) {
+    double ta0=log_info ? now_ms() : 0.0;
+    err=pt_accel_prepare(g,b,w,&extra,&rq_static,&rq_movers,&rq_slices);
+    if (err) return err;
+    if (log_info) accel_ms=now_ms()-ta0;
+  }
   // Keep Pixel at 96 bytes: store the optional glossy lobe plane right after
   // the diffuse strip, and the optional eye-media AOV plane right after that.
-  bool split=c[BS_CAM_DENOISE_PASSES]!=0;
+  bool split=c[BS_CAM_DENOISE_PASSES]!=0 && e->glossy!=NULL;
+  if (c[BS_CAM_DENOISE_PASSES]!=0 && !split) packet.mode|=NoSplit;
   bool media=e->media!=NULL;
   size_t media_plane=split ? 2 : 1;
   size_t planes=media_plane+(media ? 1 : 0);
@@ -258,7 +330,8 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
       packet.end=pt_pacer_next_spp(&pacer,count);
       wgpuQueueWriteBuffer(g->queue,b->batch.handle,0,&packet,sizeof(Batch));
     }
-    if (e->budget) {
+    bool upload_budget=e->budget && (c[BS_CAM_OPAQUE_SPP]>0.f || c[BS_CAM_EDGE_BUDGET]>0.f || w->stellar);
+    if (upload_budget) {
       memset(out,0,size*sizeof(Pixel));
       for (size_t i=0;i<size;i++)
         out[i].samples=e->budget[offset+i];
@@ -270,7 +343,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     bool ok=enc!=NULL;
     // Zero the primary plane so a silently dropped or killed dispatch on a
     // later strip reads back samples==0 instead of recycling the prior strip.
-    if (ok && !e->budget)
+    if (ok && !upload_budget)
       wgpuCommandEncoderClearBuffer(enc,b->result.handle,0,size*sizeof(Pixel));
     // Each compute pass ends before the next reads its immutable result.
     // Prepasses don't bind the path output (binding 7).
@@ -286,7 +359,11 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
       args[0].storage.size=sizeof(Batch);
       ok=bs_dispatch_inputs(g,enc,psos->seed,args,input_mask,&extra,(e->width+7)/8,(packet.di_rows+7)/8,1);
     }
-    if (ok && count && ((!y && passes) || packet.di_fields)) ok=flush_batch(g,&enc);
+    if (ok && count && ((!y && passes) || packet.di_fields)) {
+      double ts0=log_info ? now_ms() : 0.0;
+      ok=flush_batch(g,&enc);
+      if (log_info) seed_ms+=now_ms()-ts0;
+    }
     for (unsigned first=0;ok && first<count;) {
       unsigned step=pt_pacer_next_spp(&pacer,count-first);
       packet.first=first;
@@ -297,7 +374,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
       args[0].storage.size=sizeof(Batch);
       ok=bs_dispatch_inputs(g,enc,psos->path,args,mask,&extra,(e->width+7)/8,(packet.rows+7)/8,1);
       if (!ok) break;
-      double t0=pacer.adaptive ? now_ms() : 0.0;
+      double t0=(pacer.adaptive || log_info) ? now_ms() : 0.0;
       if (packet.end<count) ok=flush_batch(g,&enc);
       else if (gpu_denoise) {
         ok=pt_denoise_pack(g,enc,&sc->denoise,b->result,e->width,packet.rows,y,count);
@@ -316,10 +393,16 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
         ok=bs_read(g,enc,b->result,b->read,out,rb);
         readback_bytes+=rb;
       }
-      if (ok && pacer.adaptive) {
+      if (ok && (pacer.adaptive || log_info)) {
         double dt=now_ms()-t0;
-        if (isfinite(dt) && dt>peak_ms) peak_ms=dt;
-        pt_pacer_record(&pacer,packet.rows,step,dt);
+        if (log_info && isfinite(dt)) {
+          if (packet.end<count) path_ms+=dt;
+          else read_ms+=dt;
+        }
+        if (pacer.adaptive) {
+          if (isfinite(dt) && dt>peak_ms) peak_ms=dt;
+          pt_pacer_record(&pacer,packet.rows,step,dt);
+        }
       }
       if (!seen_min_spp || step<seen_min_spp) seen_min_spp=step;
       if (step>seen_max_spp) seen_max_spp=step;
@@ -327,37 +410,35 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
       first=packet.end;
     }
     if (ok && !count) {
+      double tr0=log_info ? now_ms() : 0.0;
       size_t rb=size*planes*sizeof(Pixel);
       ok=bs_read(g,enc,b->result,b->read,out,rb);
       readback_bytes+=rb;
+      if (log_info) read_ms+=now_ms()-tr0;
     }
     if (enc) wgpuCommandEncoderRelease(enc);
     if (!bs_pop(g) || !ok) { err=PT_WGPU_DISPATCH_FAILED; break; }
-    if (need_host_raw) for (size_t j=0;j<size;j++) {
-      const Pixel *p=out+j;
-      if (!p->samples || p->samples>count) {
-        err=report_incomplete_tile(g,y,e->width,j,p->samples,count);
-        break;
-      }
-      if (split) {
-        if (e->glossy) { e->output[offset+j]=p->total; e->glossy[offset+j]=out[size+j].total; }
-        else e->output[offset+j]=p->total+out[size+j].total;
-      } else e->output[offset+j]=p->total;
-      if (media) {
-        const Pixel *mp=out+media_plane*size+j;
-        e->media[offset+j]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
-      }
-      if (e->budget) {
-        Guide *guide=e->guide+offset+j;
-        if (guide->id!=p->id) { guide->id=UINT32_MAX-1; guide->tint=rgb(1); }
-      } else if (e->guide) e->guide[offset+j]=(Guide){.normal=p->normal_z.xyz,.tint=p->tint_rough.xyz,
-                   .local=rgb(0),.z=p->normal_z.w,.rough=p->tint_rough.w,.id=p->id,.second=p->second};
+    if (need_host_raw) {
+      double tu0=log_info ? now_ms() : 0.0;
+      UnpackJob uj={
+        .out=out,.e=e,.size=size,.offset=offset,.media_plane=media_plane,
+        .y0=y,.rows=packet.rows,.count=count,.split=split,.media=media,.bad_j=SIZE_MAX,
+      };
+      if (size>=32768u && packet.rows>=4u) bs_rows(packet.rows,unpack_row,&uj);
+      else for (unsigned r=0;r<packet.rows;r++) unpack_row(&uj,r);
+      size_t bad=atomic_load_explicit(&uj.bad_j,memory_order_relaxed);
+      if (bad!=SIZE_MAX) err=report_incomplete_tile(g,y,e->width,bad,out[bad].samples,count);
+      if (log_info) unpack_ms+=now_ms()-tu0;
     }
     if (err) break;
     if (!seen_min_rows || packet.rows<seen_min_rows) seen_min_rows=packet.rows;
     if (packet.rows>seen_max_rows) seen_max_rows=packet.rows;
     strips++;
     y+=packet.rows;
+  }
+  if (!err && pacer.adaptive && !integrated) {
+    sc->pace_w=e->width; sc->pace_max_rows=max_rows; sc->pace_max_spp=cap_spp; sc->pace_key=key;
+    sc->pace_rows=pacer.rows; sc->pace_spp=pacer.spp;
   }
   if (!err && gpu_denoise) {
     if (!need_host_raw) {
@@ -393,7 +474,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     }
   }
   if (!err && split && e->glossy && !e->denoised) e->has_glossy=true;
-  if (!err && getenv("BLOODSHOT_GPU_INFO")) {
+  if (!err && log_info) {
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
     size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size+
                      pt_denoise_bytes(&sc->denoise)+pt_shafts_bytes(&sc->shafts);
@@ -402,10 +483,13 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     const char *dn_mode=gpu_denoise ? "gpu" : (split ? "cpu" : "off");
     const char *sh_mode=gpu_shafts ? "gpu" : (shaft_lamps ? "cpu" : "off");
     fprintf(stderr,"trace: wgpu %ux%u, %u spp, %u strips, %u batches (rows %u..%u, spp %u..%u, peak %.1f ms), "
-            "variant=%u, DI=%u grids=%u, denoise=%s, readback=%zu B, shafts=%s, buffers=%zu B, pages=%zu B, volume=%zu B, "
+            "pack=%.1f accel=%.1f seed=%.1f path=%.1f last+read=%.1f unpack=%.1f ms, "
+            "rq=%u(s=%u,m=%u,sl=%u), variant=%llu, DI=%u grids=%u, denoise=%s, readback=%zu B, shafts=%s, buffers=%zu B, pages=%zu B, volume=%zu B, "
             "geometry write=%zu B, atlas write=%zu B\n",
             e->width,e->height,count,strips,batches,seen_min_rows,seen_max_rows,seen_min_spp,seen_max_spp,peak_ms,
-            key,packet.di_fields,passes,dn_mode,readback_bytes,sh_mode,allocated+(layout->paged ? 0 : table),
+            pack_ms,accel_ms,seed_ms,path_ms,read_ms,unpack_ms,
+            (key&RqOn) ? 1u : 0u,rq_static,rq_movers,rq_slices,
+            (unsigned long long)key,packet.di_fields,passes,dn_mode,readback_bytes,sh_mode,allocated+(layout->paged ? 0 : table),
             layout->paged ? table : 0,volume,
             b->vertices.written+b->nodes.written+b->indices.written,b->atlas.written);
   }
@@ -466,7 +550,7 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
 #ifndef _WIN32
   bs_compute_on_release(dispatch_release_tls);
 #endif
-  unsigned key=capability(e);
+  uint64_t key=capability(e);
   if (!s->device) {
     s->device=calloc(1,sizeof(TraceBuffers));
 #ifndef _WIN32
@@ -477,6 +561,15 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
 #endif
   }
   if (layout.paged) key|=Paged;
+  if (!(e->control&Generic) && pt_accel_eligible(g,e->world,&layout)) {
+    key|=RqOn;
+    bool has_movers=false;
+    for (unsigned j=0;j<e->world->count;j++) {
+      const Object *o=e->world->objects+j;
+      if (o->mask && o->moves && e->world->bank->meshes[o->mesh].tree.used) { has_movers=true; break; }
+    }
+    if (has_movers) key|=(pt_accel_mode()==2u) ? RqExact : RqSlices;
+  }
   err=s->device ? trace(g,s->device,key,e,&layout,s->reveal.mode!=0u) : "cannot allocate wgpu path state";
   if (err && !force) {
     e->denoised=false; e->denoised_out=NULL;

@@ -11,6 +11,7 @@ typedef struct {
   WGPUDevice device;
   WGPUQueue queue;
   bool software;
+  bool ray_query;
   char adapter[256];
   char error[2048];
 } Compute;
@@ -37,6 +38,7 @@ uint32_t bs_compute_max_texture_2d(void);
 uint64_t bs_compute_max_storage_bytes(void);
 WGPUComputePipeline bs_pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry);
 WGPUComputePipeline bs_wgsl(Compute *gpu,const char *source,const char *entry);
+WGPUComputePipeline bs_wgsl_trusted(Compute *gpu,const char *source,const char *entry);
 void bs_release(Storage *buf);
 bool bs_reserve(Compute *gpu,Storage *buf,size_t size,WGPUBufferUsage usage);
 bool bs_upload(Compute *gpu,Storage *buf,const void *bytes,size_t size);

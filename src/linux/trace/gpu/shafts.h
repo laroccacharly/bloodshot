@@ -114,7 +114,9 @@ static PtShaftsPipe *pt_shafts_compile(Compute *g, PtShafts *sh, unsigned skey,
 
   static const char prefix[] =
     "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n"
-    "const hasMedia=false;\n";
+    "const hasMedia=false;\n"
+    "fn quantizeTime(t:f32)->f32 {return t;}\n"
+    "fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {return traverseSw(r,t,mask,start,end);}\n";
   static const char med_stub[] = {
 #embed "medium_stub.wgsl.inc"
   , 0 };

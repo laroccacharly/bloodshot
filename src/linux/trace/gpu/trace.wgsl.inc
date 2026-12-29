@@ -34,14 +34,14 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     let p=vec2u(id.x,id.y+cam.origin);
     let i=id.y*cam.size.x+id.x;
     let seed=hash32(p.y*cam.size.x+p.x+u32(cam.history.x)*0x9e3779b9u);
-    let split=cam.quality.z>0.;
+    let split=cam.quality.z>0. && (cam.mode&16u)==0u;
     let strip=cam.size.x*cam.rows;
     let moff=select(strip,2u*strip,split);
     var pixel:Pixel;
     var gpix:Pixel;
     var mpix:Pixel;
     if(cam.first!=0u || cam.history.y>0.) {pixel=pixels[i];}
-    else {
+    if(cam.first==0u && pixel.samples==0u) {
         pixel.samples=budget(p);
         if(hasStar && cam.stellar!=0u) {pixel.samples=limb(p,pixel.samples);}
     }
@@ -50,7 +50,7 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     let meter=hasStar && cam.stellar!=0u && cam.quality.z==0.;
     for(var j=cam.first;j<min(cam.end,pixel.samples);j++) {
         let n=Net(seed,j);
-        let t=draw(n,select(2u,4u,cam.sky.w>0. || cam.shutter.x>0.));
+        let t=quantizeTime(draw(n,select(2u,4u,cam.sky.w>0. || cam.shutter.x>0.)));
         let s=path(lens(t),p,n,t,pixel.samples);
         if(j==0u || pixel.id==paneImage) {
             pixel.normalZ=s.normalZ;

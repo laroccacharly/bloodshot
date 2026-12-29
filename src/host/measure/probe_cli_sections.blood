@@ -301,7 +301,7 @@ priv fn probe_env_json() -> str {
         }),
         probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_DENOISE", values: "oidn", def_val: "unset", scope: "pathtrace",
-            desc: "Enables opt-in GPU OpenImageDenoise 2.x Metal backend when set to oidn.",
+            desc: "Enables opt-in GPU OpenImageDenoise 2.x backend (Metal on macOS, CUDA on Linux) when set to oidn.",
         }),
         probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_TRACE_DETAIL", values: "1|2", def_val: "1", scope: "pathtrace",
@@ -325,7 +325,15 @@ priv fn probe_env_json() -> str {
         }),
         probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_OIDN_LIB", values: "file path", def_val: "auto-search", scope: "pathtrace",
-            desc: "Explicit path to libOpenImageDenoise.dylib.",
+            desc: "Explicit path to libOpenImageDenoise.dylib (macOS) or libOpenImageDenoise.so (Linux).",
+        }),
+        probe_env_item(ProbeEnvItem {
+            name: "BLOODSHOT_RAY_QUERY", values: "auto|sliced|exact|off", def_val: "auto", scope: "pathtrace",
+            desc: "Linux Vulkan hardware ray_query acceleration (auto/sliced uses sliced mover TLAS; exact uses SW movers; off uses SW BVH).",
+        }),
+        probe_env_item(ProbeEnvItem {
+            name: "BLOODSHOT_RQ_SLICES", values: "odd int 1..63", def_val: "15", scope: "pathtrace",
+            desc: "Shutter slice count for moving instances in Linux hardware ray_query sliced mode.",
         }),
         probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_NO_CACHE", values: "non-empty != 0", def_val: "0", scope: "cache",

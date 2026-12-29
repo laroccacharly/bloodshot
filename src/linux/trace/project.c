@@ -2,6 +2,7 @@
 // No grid velocity approximation: reflected subjects can travel farther
 // than the search window, or be behind the plane of the real camera.
 #include "history.h"
+#include "oidn.h"
 #include "air.h"
 
 typedef struct {
@@ -81,6 +82,28 @@ static bool visible(const Merge *m,Match a,unsigned p) {
 static bool gather(const Merge *m,Match a,V2 q,V4 *result) {
   int w=m->e->width,h=m->e->height;
   if (!(q.x>-.75f && q.x<w-.25f && q.y>-.75f && q.y<h-.25f)) return false;
+  if (pt_oidn_enabled()) {
+    // Keep temporal reprojection spatially uncorrelated for OIDN: resampling raw
+    // noisy exposures with 4x4 Catmull-Rom creates correlated multi-pixel clumps
+    // that OIDN preserves as surface texture.
+    int nx=(int)floorf(q.x+.5f),ny=(int)floorf(q.y+.5f);
+    if (nx<0) nx=0; else if (nx>=w) nx=w-1;
+    if (ny<0) ny=0; else if (ny>=h) ny=h-1;
+    unsigned p=(unsigned)ny*(unsigned)w+(unsigned)nx;
+    if (!visible(m,a,p)) return false;
+    V4 tap=m->prior->raw[p];
+    V scale=vmax(a.g.tint,rgb(.015f))/vmax(m->prior->guide[p].tint,rgb(.015f));
+    float past=m->prior->echo[p].flux;
+    if (past>1.e-5f && a.echo.flux>0) {
+      float ratio=a.echo.flux/past;
+      if (ratio>1.5f || ratio<.66667f) return false;
+      float direct=m->e->world->c[BS_CAM_BOUNCES]==1 ? 1 : sat(past*m->past->c[BS_CAM_EXPOSURE]/hi(.01f,lum(tap.xyz)));
+      scale=rgb(lerp(1,ratio,direct));
+    }
+    *result=(V4){vmax(tap.xyz*scale,rgb(0)).x,vmax(tap.xyz*scale,rgb(0)).y,vmax(tap.xyz*scale,rgb(0)).z,
+                 tap.w*sq(lum(scale))};
+    return true;
+  }
   int x=floorf(q.x),y=floorf(q.y);
   float u=q.x-x,v=q.y-y;
   bool cubic=x>0 && y>0 && x+2<w && y+2<h && a.echo.kind==Diffuse;

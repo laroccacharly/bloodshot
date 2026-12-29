@@ -1,7 +1,15 @@
 // Deterministic reference path. One worker owns a pixel through all of its
 // samples, including the adaptive decision and the variance reduction.
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "history.h"
+#include "oidn.h"
 #include "aov.h"
+#include <stdio.h>
+#ifndef _WIN32
+#include <time.h>
+#endif
 #include "print.h"
 #include "air.h"
 #include "stellar.h"

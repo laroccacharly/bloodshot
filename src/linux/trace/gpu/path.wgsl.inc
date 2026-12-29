@@ -28,7 +28,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
     if(hasAlpha) {covKey=hash32(n0.seed+n0.sample*0x85ebca6bu);}
     var n=n0;
     var sample=Sample(vec3f(0),vec3f(0),none,vec4f(0,0,0,60000),vec4f(1,1,1,-1),0.,0.,vec3f(0),vec3f(0),vec3f(0));
-    let split=cam.quality.z>0.;
+    let split=cam.quality.z>0. && (cam.mode&16u)==0u;
     var diffPart=vec3f(0);
     var sumAfter0=vec3f(0);
     var r=primary(lens0,p,n);

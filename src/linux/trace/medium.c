@@ -330,6 +330,10 @@ uint64_t pt_mediums_version(const PtMediums *m) {
   return m ? m->version : 0ull;
 }
 
+bool pt_mediums_is_lit(const PtMediums *m) {
+  return m != NULL && m->lit;
+}
+
 const BsMedium3D *pt_medium_of_obj(const World *w, const Object *o) {
   if (!w->mediums || !o || o < w->objects || o >= w->objects + w->count) return NULL;
   if (o->m.finish.w != BS_DRAW_INSTANCE || !o->ext) return NULL;
