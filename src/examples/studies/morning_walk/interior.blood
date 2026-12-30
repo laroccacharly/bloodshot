@@ -1,0 +1,207 @@
+/// Oak, walnut, plaster and two tall reveals facing the garden.
+namespace bloodshot.morning_walk
+
+priv struct Interior {
+    priv box: bloodshot.MeshId
+    priv panel: bloodshot.MeshId
+    priv leg: bloodshot.MeshId
+    priv vase: bloodshot.MeshId
+    priv shade: bloodshot.MeshId
+    priv pot: bloodshot.MeshId
+    priv fringe: bloodshot.MeshId
+    priv floor: Vec<bloodshot.MeshId>
+}
+
+priv fn oak(tone: u64) -> bloodshot.Mesh3D {
+    let boards = bloodshot.Mesh3D {}
+    for row in 0..35 {
+        let z = -2.0 + 0.182 * row.to_f32()
+        let joint = 0.45 * ((row * 3) % 5).to_f32()
+        for col in 0..7 {
+            if (row * 13 + col * 9 + col * row) % 5 != tone { continue }
+            let x = -8.2 + joint + col.to_f32() * 2.25
+            boards.push_box(v(x, -0.04, z), v(x + 2.248, 0.0, z + 0.1805), 1.0)
+        }
+    }
+    boards
+}
+
+priv fn fringe() -> bloodshot.Mesh3D {
+    let yarn = bloodshot.Mesh3D {}
+    for i in 0..53 {
+        let z = -0.354 + i.to_f32() * 0.0135
+        let len = 0.052 + 0.011 * std.f32.sin(i.to_f32() * 1.47)
+        yarn.push_box(v(0.0, 0.001, z), v(len, 0.007, z + 0.008), 1.0)
+    }
+    yarn
+}
+
+priv fn furnish(mut g: bloodshot.Geometry3D) -> Interior {
+    let floor: Vec<bloodshot.MeshId> = []
+    for i in 0..5 { floor.push(g.add(oak(i))) }
+    Interior {
+        floor: move floor
+        fringe: g.add(fringe())
+        box: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.0, 0))
+        panel: g.add(bloodshot.Mesh3D.panel())
+        leg: g.add(turn([p(0.0, 0.0), p(0.016, 0.0), p(0.032, 0.21), p(0.0, 0.21)]))
+        vase: g.add(turn([
+            p(0.0, 0.0), p(0.069, 0.0), p(0.076, 0.008), p(0.078, 0.032)
+            p(0.106, 0.095), p(0.108, 0.139), p(0.093, 0.176), p(0.054, 0.206)
+            p(0.04, 0.229), p(0.041, 0.284), p(0.046, 0.292), p(0.038, 0.294)
+            p(0.033, 0.249), p(0.0, 0.168)
+        ]))
+        shade: g.add(turn([p(0.198, 0.0), p(0.2, 0.005), p(0.146, 0.22), p(0.14, 0.22)]))
+        pot: g.add(turn([p(0.0, 0.0), p(0.136, 0.0), p(0.15, 0.013), p(0.192, 0.34), p(0.18, 0.346), p(0.0, 0.311)]))
+    }
+}
+
+priv fn block(mut s: bloodshot.Scene3D, room: Interior, pos: bloodshot.V3, size: bloodshot.V3, c: bloodshot.V3) {
+    s.instance(room.box, bloodshot.Transform3D.at(pos).scaled(size.x, size.y, size.z), matte(c))
+}
+
+priv fn plaster() -> bloodshot.V3 { v(0.735, 0.661, 0.539) }
+priv fn trim() -> bloodshot.V3 { v(0.855, 0.79, 0.666) }
+priv fn walnut() -> bloodshot.V3 { v(0.194, 0.074, 0.032) }
+
+priv fn window(mut s: bloodshot.Scene3D, r: Interior, x: f32) {
+    block(mut s, r, v(x, 0.19, -1.94), v(2.34, 0.38, 0.26), plaster())
+    block(mut s, r, v(x, 2.82, -1.94), v(2.34, 0.36, 0.26), plaster())
+    block(mut s, r, v(x, 0.39, -1.87), v(2.46, 0.054, 0.36), trim())
+    for i in 0..4 {
+        let w: f32 = if i == 0 || i == 3 { 0.085 } else { 0.045 }
+        block(mut s, r, v(x - 1.14 + 0.76 * i.to_f32(), 1.51, -1.94), v(w, 2.26, 0.099), trim())
+    }
+    for i in 0..3 {
+        block(mut s, r, v(x, 0.439 + 1.08 * i.to_f32(), -1.94), v(2.34, 0.05, 0.105), trim())
+    }
+    s.push_area_light(r.panel, bloodshot.AreaLight {
+        position: v(x, 1.51, -2.1), target: v(x, 1.51, 0.0), width: 2.33, height: 2.24
+        flux: v(14.0, 19.0, 26.0), cast_shadow: false, one_sided: true
+    })
+}
+
+priv fn house(mut s: bloodshot.Scene3D, r: Interior) {
+    for i in 0..r.floor.len() {
+        let tone = i.to_f32()
+        s.instance(r.floor[i], bloodshot.Transform3D {}, bloodshot.Material3D {
+            albedo: v(0.42, 0.227, 0.106).mul(0.85 + tone * 0.071), roughness: 0.34 + 0.027 * tone
+        })
+    }
+    block(mut s, r, v(0.0, -0.07, 1.1), v(13.0, 0.08, 7.0), walnut())
+    block(mut s, r, v(0.0, 3.04, 1.6), v(12.0, 0.08, 7.6), plaster())
+    block(mut s, r, v(-5.64, 1.5, 1.6), v(0.14, 3.0, 7.3), plaster())
+    block(mut s, r, v(5.64, 1.5, 1.6), v(0.14, 3.0, 7.3), plaster())
+    block(mut s, r, v(-5.0, 1.5, -1.94), v(1.2, 3.0, 0.26), plaster())
+    block(mut s, r, v(-0.94, 1.5, -1.94), v(2.24, 3.0, 0.26), plaster())
+    block(mut s, r, v(4.06, 1.5, -1.94), v(3.08, 3.0, 0.26), plaster())
+    block(mut s, r, v(0.0, 0.061, -1.789), v(11.2, 0.122, 0.05), trim())
+    window(mut s, r, -3.23)
+    window(mut s, r, 1.35)
+    // A deep passage across her line of travel, with a darker room beyond.
+    block(mut s, r, v(3.34, 1.5, -1.28), v(0.24, 3.0, 1.08), plaster())
+    block(mut s, r, v(3.34, 1.5, 2.88), v(0.24, 3.0, 4.28), plaster())
+    block(mut s, r, v(3.34, 2.62, 0.0), v(0.24, 0.76, 1.48), plaster())
+    for i in 0..2 {
+        let z = 0.74 * (i.to_f32() * 2.0 - 1.0)
+        block(mut s, r, v(3.34, 1.12, z), v(0.29, 2.24, 0.089), walnut())
+    }
+}
+
+priv fn painting(mut s: bloodshot.Scene3D, r: Interior, sphere: bloodshot.MeshId) {
+    block(mut s, r, v(-1.15, 1.567, -1.755), v(0.918, 1.114, 0.07), walnut())
+    block(mut s, r, v(-1.15, 1.567, -1.714), v(0.88, 1.076, 0.015), trim())
+    block(mut s, r, v(-1.15, 1.567, -1.703), v(0.694, 0.89, 0.008), v(0.68, 0.484, 0.316))
+    s.instance(sphere, at(-1.047, 1.783, -1.695).scaled(0.136, 0.136, 0.004), matte(v(0.75, 0.177, 0.065)))
+    s.instance(sphere, at(-1.239, 1.42, -1.689).scaled(0.233, 0.26, 0.004), matte(v(0.075, 0.146, 0.124)))
+    block(mut s, r, v(-1.15, 1.248, -1.679), v(0.694, 0.251, 0.006), v(0.123, 0.061, 0.024))
+}
+
+priv fn credenza(mut s: bloodshot.Scene3D, r: Interior, sphere: bloodshot.MeshId) {
+    let x = -0.932f32
+    for i in 0..4 {
+        s.instance(r.leg, at(x - 0.788 + 1.576 * (i % 2).to_f32(), 0.0, -1.677 + 0.324 * (i / 2).to_f32()), matte(walnut()))
+    }
+    block(mut s, r, v(x, 0.453, -1.539), v(1.88, 0.498, 0.464), walnut().mul(0.54))
+    block(mut s, r, v(x, 0.713, -1.515), v(1.921, 0.042, 0.515), walnut())
+    for i in 0..4 {
+        let center = x + (i.to_f32() - 1.5) * 0.458
+        block(mut s, r, v(center, 0.455, -1.285), v(0.449, 0.445, 0.047), walnut().mul(1.0 + 0.05 * i.to_f32()))
+        s.instance(sphere, at(center, 0.579, -1.244).scaled(0.065, 0.008, 0.017), brass())
+    }
+    s.instance(r.vase, at(-1.612, 0.734, -1.48), bloodshot.Material3D { albedo: v(0.104, 0.3, 0.275), roughness: 0.26 })
+    s.instance(r.vase, at(-1.389, 0.734, -1.47).scaled(0.815, 0.52, 0.815), matte(trim()))
+    let lamp = -0.253f32
+    s.instance(sphere, at(lamp, 0.751, -1.511).scaled(0.119, 0.021, 0.119), brass())
+    s.instance(sphere, at(lamp, 0.914, -1.511).scaled(0.018, 0.23, 0.018), brass())
+    s.instance(r.shade, at(lamp, 1.063, -1.511), bloodshot.Material3D {
+        albedo: trim(), emission: v(1.48, 0.734, 0.251), shadow_group: 1u8
+    })
+    s.point_light(r.panel, bloodshot.PointLight3D {
+        position: v(lamp, 1.168, -1.511), intensity: v(0.173, 0.076, 0.023), softening2: 0.032, radius: 0.12, ignore: 1u8
+    })
+}
+
+priv fn plant(mut s: bloodshot.Scene3D, r: Interior, sphere: bloodshot.MeshId, x: f32) {
+    s.instance(r.pot, at(x, 0.0, -1.164), matte(v(0.48, 0.271, 0.123)))
+    for i in 0..14 {
+        let a = 2.4 * i.to_f32()
+        let reach = 0.17 + 0.045 * (i % 6).to_f32()
+        let start = v(x, 0.291, -1.164)
+        let tip = start.add(v(reach * std.f32.cos(a), 0.96 - 0.053 * i.to_f32(), reach * std.f32.sin(a)))
+        let branch = bone(start, tip)
+        let green = v(0.064, 0.149, 0.049).mul(0.75 + 0.14 * (i % 5).to_f32())
+        s.instance(sphere, branch.compose(at(0.0, 0.37, 0.0)).scaled(0.005, 0.39, 0.005), matte(green))
+        s.instance(sphere, branch.compose(at(0.0, 0.804, 0.0)).yaw(a).scaled(0.078, 0.37, 0.016), matte(green))
+    }
+}
+
+priv fn rug(mut s: bloodshot.Scene3D, r: Interior) {
+    let wool = v(0.63, 0.49, 0.343)
+    block(mut s, r, v(0.12, 0.006, -0.812), v(3.54, 0.012, 0.714), wool)
+    for i in 0..28 {
+        let z = -1.153 + 0.025 * i.to_f32()
+        block(mut s, r, v(0.12, 0.012, z), v(3.54, 0.001, 0.009), wool.mul(0.78))
+    }
+    for i in 0..2 {
+        let side = 2.0 * i.to_f32() - 1.0
+        s.instance(r.fringe, at(0.12 + side * 1.769, 0.0, -0.812).yaw(std.f32.PI * i.to_f32()), matte(wool))
+        for j in 0..4 {
+            let x = 0.12 + side * (1.642 - j.to_f32() * 0.048)
+            block(mut s, r, v(x, 0.012, -0.812), v(0.018, 0.002, 0.714), walnut())
+        }
+        block(mut s, r, v(0.12, 0.013, -0.812 + side * 0.311), v(3.54, 0.002, 0.024), walnut())
+    }
+}
+
+// Two soft ridges mask the low-resolution city in the daylight dome.
+priv fn horizon(mut s: bloodshot.Scene3D, r: Interior, sphere: bloodshot.MeshId) {
+    s.instance(r.panel, at(0.0, 0.0, -22.0).scaled(48.0, 14.4, 1.0), bloodshot.Material3D {
+        emission: v(3.25, 3.48, 3.39), albedo: v(0.0, 0.0, 0.0)
+    })
+    for i in 0..5 {
+        let x = i.to_f32() * 7.0 - 14.0
+        let y = -0.44 + 0.32 * std.f32.cos(x)
+        s.instance(sphere, tilt(at(x, y, -16.0), 0.11).scaled(6.0, 2.81, 1.0), bloodshot.Material3D {
+            emission: v(1.22, 1.48, 1.57), albedo: v(0.022, 0.03, 0.035)
+        })
+        s.instance(sphere, tilt(at(x + 2.0, y, -11.0), -0.14).scaled(5.5, 1.66, 1.0), bloodshot.Material3D {
+            emission: v(0.41, 0.578, 0.565), albedo: v(0.05, 0.08, 0.07)
+        })
+    }
+}
+
+priv fn interior(mut s: bloodshot.Scene3D, r: Interior, sphere: bloodshot.MeshId) {
+    horizon(mut s, r, sphere)
+    house(mut s, r)
+    painting(mut s, r, sphere)
+    credenza(mut s, r, sphere)
+    plant(mut s, r, sphere, -3.665)
+    plant(mut s, r, sphere, 2.664)
+    rug(mut s, r)
+    s.directional(r.panel, v(0.394, -0.51, 1.0), 0.72, v(13.6, 8.79, 4.37))
+    s.push_area_light(r.panel, bloodshot.AreaLight {
+        position: v(1.45, 2.53, 2.52), target: v(0.0, 1.0, 0.0), width: 6.4, height: 1.68
+        flux: v(25.0, 31.0, 41.0), specular_scale: 0.48
+    })
+}

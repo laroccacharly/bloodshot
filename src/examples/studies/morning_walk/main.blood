@@ -1,0 +1,118 @@
+/// Morning Walk. Ten heel strikes, two windows and a single travelling shot.
+namespace bloodshot.morning_walk
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn p(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+priv fn at(x: f32, y: f32, z: f32) -> bloodshot.Transform3D { bloodshot.Transform3D.at(v(x, y, z)) }
+priv fn matte(c: bloodshot.V3) -> bloodshot.Material3D { bloodshot.Material3D { albedo: c, roughness: 0.74 } }
+priv fn brass() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.82, 0.48, 0.17), metallic: 0.94, roughness: 0.29 }
+}
+priv fn turn(path: [bloodshot.Profile3D]) -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe_profile(path, bloodshot.LatheOptions { segments: 28u32, crease_deg: 54.0 })
+}
+
+priv const LENGTH_NS: u64 = 6000000000
+priv const STRIDE: f32 = 0.55
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid { bpm: 96.0, phase_s: 4.0 / 24.0 } }
+priv fn along(t: f32) -> f32 { (t - 3.0) * STRIDE / clock().period_s().to_f32() }
+
+priv fn footsteps(wav: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let track = audio.sfx.Track.new(LENGTH_NS, 48000u32)
+    for i in 0..10 {
+        let hit = clock().beat_ns(i)
+        let pan = 0.12 * along(bloodshot.secs(hit))
+        let board = std.f64.cos(i.to_f64() * 2.46)
+        let weight = 0.94 + 0.07 * board
+        track.strike(hit, .Wood, 342.0 + 26.0 * board, 46.0, 1.02, pan, 0.23 * weight)
+        track.strike(hit + bloodshot.ms(3), .Wood, 92.0 + 6.0 * board, 163.0, 0.34, pan, 0.65 * weight)
+        track.strike(hit + bloodshot.ms(67), .Felt, 146.0 - 9.0 * board, 95.0, 0.55, pan, 0.19 * weight)
+    }
+    track.add_early_reflections(0.17)
+    bloodshot.write_wav_i16(wav, track.master_clean(-22.0, -2.5))?
+}
+
+priv struct Walk {
+    priv room: Interior
+    priv figure: Figure
+    priv globe: bloodshot.MeshId
+    priv spp: u32
+}
+
+priv fn camera(t: f32) -> bloodshot.Camera3D {
+    let drift = std.f32.cos(t * std.f32.PI / 6.0)
+    let eye = v(along(t) + 0.24 + 0.83 * drift, 1.19 - 0.11 * drift, 4.22 + 0.2 * drift)
+    let target = v(along(t) + 0.24 - 0.11 * t / 6.0, 0.843, 0.0)
+    bloodshot.Camera3D.photograph(eye, target, target.distance(eye), 0.024, 0.046, 4.0)
+}
+
+impl bloodshot.Painter for Walk {
+    fn draw(r: Walk, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("gallery", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let end = t + stage.shutter_s
+            stage.scene3d.begin_shutter(camera(t), camera(end), bloodshot.Trace3D {
+                spp: r.spp, bounces: 5u32, denoise_passes: 5u32, coverage_filter: 0.90
+                adaptive_error: 0.015, min_spp: 16u32
+                candidates: 8u32, neighbours: 4u32
+                temporal: .Some(bloodshot.Temporal3D {
+                    frame: sample.frame, history: 3u32, gamma: 1.85
+                    edge_spp: 0u32, spatial_passes: 5u32
+                })
+                filter_glossy: 1.2, firefly_limit: 5.0
+                hdri: bloodshot.Environment3D { daylight: true, strength: 1.5, probability: 0.06 }
+                exposure: 1.0
+            })
+            interior(mut stage.scene3d, r.room, r.globe)
+            walk(mut stage.scene3d, r.figure, r.globe, t, end)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.115, print_65mm: 0.31, bloom_threshold: 1.35, bloom_intensity: 0.046
+                bloom_radius_px: 16.0, vignette: 0.18
+            })
+        }
+    }
+}
+
+priv fn film(spp: u32, sound: bool) -> bloodshot.Scene<Walk> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Walk { room: furnish(mut g), figure: sculpt(mut g), globe: g.add(bloodshot.Mesh3D.sphere(1.0, 1)), spp }
+    let seq = bloodshot.Seq.new()
+    for i in 0..10 {
+        seq.seek(clock().beat_ns(i))
+        let _ = seq.beat("Heel $i")
+    }
+    seq.seek(LENGTH_NS)
+    let clips: Vec<bloodshot.AudioClip> = []
+    if sound {
+        let wav = "target/morning_walk.wav"
+        footsteps(wav)?
+        clips.push(bloodshot.AudioClip.single(wav))
+    }
+    bloodshot.Scene<Walk> {
+        title: "Morning Walk", duration_ns: LENGTH_NS, tl: seq.compile_timeline()?
+        geometry: move g, rig: move rig, audio: move clips
+        spec: bloodshot.CanvasSpec {
+            width_px: bloodshot.EvenPx(1280u32), height_px: bloodshot.EvenPx(720u32)
+            fps: bloodshot.Fps(24u32), ..bloodshot.CanvasSpec.hd1080p60()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let spp = params.integer(bloodshot.IntParam {
+                name: "spp", domain: .Look, initial: 48, min: 1, max: 256, help: "Path samples per pixel"
+            })?
+            let .Some(opts) = params.finish()? else { return 0u8 }
+            bloodshot.run_scene_cli(film(spp.to_u32(), opts.uses_audio())?, opts)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("Morning Walk: ${e.detail}")
+                1u8
+            }
+        }
+    }
+}

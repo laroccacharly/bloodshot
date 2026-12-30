@@ -1,0 +1,90 @@
+/// Angles in radians, distances in metres. Positive Z is the camera side.
+namespace bloodshot.morning_walk
+
+priv struct Pose {
+    priv pelvis: bloodshot.Transform3D
+    priv chest: bloodshot.Transform3D
+    priv head: bloodshot.Transform3D
+    priv skirt: bloodshot.Transform3D
+    priv steps: f32
+}
+
+priv fn tilt(m: bloodshot.Transform3D, a: f32) -> bloodshot.Transform3D {
+    m.rotated_about(v(0.0, 0.0, 1.0), a)
+}
+
+priv fn pose(t: f32) -> Pose {
+    let steps = (t - clock().phase_s.to_f32()) / clock().period_s().to_f32()
+    let a = steps * std.f32.PI
+    let rise = -0.017 * std.f32.cos(2.0 * a - 0.54)
+    let sway = 0.026 * std.f32.sin(a)
+    let base = at(along(t), 0.898 + rise, sway)
+    let pelvis = base.yaw(0.112 * std.f32.cos(a)).pitch(-0.046 * std.f32.sin(a))
+    let chest = tilt(base.yaw(-0.117 * std.f32.cos(a - 0.24)).pitch(-0.022 * std.f32.sin(a)), -0.041)
+    let head = at(along(t) + 0.032, 1.551 + 0.68 * rise, 0.55 * sway).yaw(-0.075 - 0.045 * std.f32.sin(a - 0.4))
+    let skirt = tilt(base.yaw(0.065 * std.f32.cos(a - 0.6)).pitch(-0.048 * std.f32.sin(a - 0.75)), 0.068 + 0.024 * std.f32.sin(2.0 * a - 0.65))
+    Pose { pelvis, chest, head, skirt, steps }
+}
+
+priv struct Leg {
+    priv thigh: bloodshot.Transform3D
+    priv calf: bloodshot.Transform3D
+    priv shoe: bloodshot.Transform3D
+}
+
+priv fn half_wave(u: f32) -> f32 { 0.5 - 0.5 * std.f32.cos(std.f32.PI * ui.clamp01(u)) }
+
+priv fn foot(body: Pose, side: f32) -> bloodshot.Transform3D {
+    // Quantize the last strike, not the ankle. The only world translation
+    // during stance is rotation about the fixed heel or toe on the floor.
+    let offset: f32 = if side > 0.0 { 0.0 } else { 1.0 }
+    let step = 2.0 * std.f32.floor((body.steps - offset) * 0.5) + offset
+    let u = body.steps - step
+    let swing = ui.clamp01((u - 1.16) / 0.84)
+    let lift = std.f32.sin(std.f32.PI * swing)
+    let x = along(clock().phase_s.to_f32()) + STRIDE * (step + 0.5 + 2.0 * half_wave(swing - 0.063 * lift))
+    let ankle = at(x, 0.058 * lift, side * (0.079 + 0.019 * lift))
+    let heel = 0.17 * (1.0 - half_wave(u / 0.118) + half_wave((swing - 0.56) / 0.36))
+    let toe = 0.355 * (half_wave((u - 0.84) / 0.4) - half_wave((swing - 0.12) / 0.46))
+    let pivot: f32 = if toe > heel { 0.18 } else { -0.055 }
+    let pin = ankle.compose(at(pivot, 0.0, 0.0))
+    tilt(pin, heel - toe).compose(at(-pivot, 0.0, 0.0))
+}
+
+// Profiles are authored along +Y from the distal end to the proximal end.
+priv fn bone(low: bloodshot.V3, high: bloodshot.V3) -> bloodshot.Transform3D {
+    let y = high.sub(low)
+    let x = y.cross(v(0.0, 0.0, 1.0)).unit()
+    bloodshot.Transform3D { x, y, z: x.cross(y).unit(), origin: low }
+}
+
+priv fn leg(body: Pose, side: f32) -> Leg {
+    let shoe = foot(body, side)
+    let hip = body.pelvis.point(v(0.0, 0.0, side * 0.091))
+    let ankle = shoe.point(v(0.0, 0.081, 0.0))
+    let axis = ankle.sub(hip).unit()
+    let d = hip.distance(ankle)
+    let thigh = 0.426f32
+    let shin = 0.419f32
+    let span = (thigh * thigh - shin * shin + d * d) / (2.0 * d)
+    let bend = std.f32.sqrt(std.num.max(0.0f32, thigh * thigh - span * span))
+    let pole = v(1.0, 0.0, side * 0.08)
+    let knee = hip.add(axis.mul(span)).add(pole.sub(axis.mul(axis.dot(pole))).unit().mul(bend))
+    Leg { thigh: bone(knee, hip), calf: bone(ankle, knee), shoe }
+}
+
+priv struct Arm {
+    priv upper: bloodshot.Transform3D
+    priv forearm: bloodshot.Transform3D
+    priv hand: bloodshot.Transform3D
+}
+
+priv fn arm(body: Pose, side: f32) -> Arm {
+    let a = body.steps * std.f32.PI
+    let swing = -0.16 - side * 0.355 * std.f32.cos(a - 0.19)
+    let reach = swing + 0.36 - side * 0.055 * std.f32.cos(a - 0.56)
+    let shoulder = body.chest.point(v(0.0, 0.429, 0.157 * side))
+    let elbow = shoulder.add(v(0.291 * std.f32.sin(swing), -0.291 * std.f32.cos(swing), 0.068 * side))
+    let wrist = elbow.add(v(0.238 * std.f32.sin(reach), -0.238 * std.f32.cos(reach), 0.057 * side))
+    Arm { upper: bone(elbow, shoulder), forearm: bone(wrist, elbow), hand: tilt(bloodshot.Transform3D.at(wrist), reach - 0.13) }
+}

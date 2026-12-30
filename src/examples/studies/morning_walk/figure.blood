@@ -1,0 +1,139 @@
+/// Turned and pleated forms. The face is deliberately unpainted.
+namespace bloodshot.morning_walk
+
+@derive(Copy)
+priv struct Figure {
+    priv dress: bloodshot.MeshId
+    priv bodice: bloodshot.MeshId
+    priv head: bloodshot.MeshId
+    priv cap: bloodshot.MeshId
+    priv upper: bloodshot.MeshId
+    priv forearm: bloodshot.MeshId
+    priv thigh: bloodshot.MeshId
+    priv calf: bloodshot.MeshId
+    priv shoe: bloodshot.MeshId
+    priv sole: bloodshot.MeshId
+    priv band: bloodshot.MeshId
+}
+
+priv fn pleats() -> bloodshot.Mesh3D {
+    let mesh = bloodshot.Mesh3D.lathe_profile([
+        p(0.388, -0.553), p(0.391, -0.55), p(0.392, -0.54), p(0.385, -0.5)
+        p(0.358, -0.405), p(0.284, -0.246), p(0.218, -0.116), p(0.17, -0.027)
+        p(0.147, 0.046), p(0.113, 0.116), p(0.109, 0.139), p(0.0, 0.139)
+    ], bloodshot.LatheOptions { segments: 112u32 })
+    for i in 0..mesh.positions.len() {
+        let q = mesh.positions[i]
+        let n = mesh.normals[i]
+        let a = mesh.uvs[i].u * std.f32.TAU
+        let depth = ui.clamp01((0.112 - q.y) / 0.6)
+        let wave = 14.0 * a + 0.7 * std.f32.sin(3.0 * a) + depth
+        let ridge = 0.047 * depth * std.f32.cos(wave)
+        let slope = 0.65 * depth * std.f32.sin(wave)
+        let width = 1.24 - 0.42 * depth
+        let sweep = 0.049 * std.f32.sin(depth * 2.8)
+        mesh.positions[i] = v(q.x * (1.0 + ridge) + sweep, q.y + 0.009 * depth * std.f32.cos(a * 3.0), q.z * width * (1.0 + ridge))
+        mesh.normals[i] = v(n.x - slope * n.z, n.y, (n.z + slope * n.x) / width).unit()
+    }
+    mesh
+}
+
+priv fn sculpt(mut g: bloodshot.Geometry3D) -> Figure {
+    Figure {
+        dress: g.add(pleats())
+        bodice: g.add(turn([
+            p(0.0, 0.104), p(0.109, 0.108), p(0.11, 0.139), p(0.103, 0.17)
+            p(0.109, 0.214), p(0.125, 0.267), p(0.154, 0.33), p(0.158, 0.365)
+            p(0.149, 0.404), p(0.14, 0.432), p(0.137, 0.448), p(0.12, 0.464)
+            p(0.111, 0.471), p(0.0, 0.467)
+        ]))
+        head: g.add(turn([
+            p(0.0, -0.108), p(0.039, -0.101), p(0.066, -0.081), p(0.08, -0.054)
+            p(0.089, -0.012), p(0.091, 0.026), p(0.085, 0.061), p(0.069, 0.088)
+            p(0.035, 0.106), p(0.0, 0.11)
+        ]))
+        cap: g.add(turn([
+            p(0.0, -0.023), p(0.082, -0.018), p(0.098, -0.008), p(0.105, 0.015)
+            p(0.101, 0.052), p(0.084, 0.087), p(0.055, 0.107), p(0.023, 0.118), p(0.0, 0.12)
+        ]))
+        upper: g.add(turn([
+            p(0.0, -0.105), p(0.031, -0.05), p(0.037, 0.06), p(0.041, 0.36)
+            p(0.05, 0.74), p(0.052, 0.96), p(0.046, 1.08), p(0.03, 1.14), p(0.0, 1.17)
+        ]))
+        forearm: g.add(turn([
+            p(0.0, -0.064), p(0.023, 0.0), p(0.026, 0.25), p(0.039, 0.7)
+            p(0.039, 0.84), p(0.034, 1.02), p(0.026, 1.08), p(0.0, 1.12)
+        ]))
+        thigh: g.add(turn([
+            p(0.0, -0.1), p(0.047, -0.02), p(0.058, 0.15), p(0.063, 0.6), p(0.071, 0.92), p(0.0, 1.1)
+        ]))
+        calf: g.add(turn([
+            p(0.0, -0.087), p(0.03, -0.04), p(0.032, 0.0), p(0.0295, 0.12)
+            p(0.04, 0.36), p(0.055, 0.59), p(0.057, 0.7), p(0.052, 0.83)
+            p(0.048, 0.97), p(0.044, 1.04), p(0.0, 1.1)
+        ]))
+        shoe: g.add(turn([p(0.0, 0.009), p(0.112, 0.012), p(0.12, 0.026), p(0.11, 0.044), p(0.076, 0.054), p(0.0, 0.057)]))
+        sole: g.add(turn([p(0.0, 0.0), p(1.0, 0.0), p(1.0, 0.01), p(0.95, 0.014), p(0.0, 0.014)]))
+        band: g.add(turn([p(0.0, -0.5), p(1.0, -0.5), p(1.0, 0.5), p(0.0, 0.5)]))
+    }
+}
+
+priv fn skin() -> bloodshot.Material3D { matte(v(0.65, 0.335, 0.191)) }
+priv fn linen() -> bloodshot.Material3D { matte(v(0.57, 0.093, 0.036)) }
+priv fn hair() -> bloodshot.Material3D { bloodshot.Material3D { albedo: v(0.034, 0.013, 0.009), roughness: 0.355 } }
+priv fn leather() -> bloodshot.Material3D { bloodshot.Material3D { albedo: v(0.045, 0.018, 0.014), roughness: 0.4 } }
+
+priv fn detail(mut s: bloodshot.Scene3D, mesh: bloodshot.MeshId, a: bloodshot.Transform3D, b: bloodshot.Transform3D, local: bloodshot.Transform3D, mat: bloodshot.Material3D) {
+    s.moving_instance(mesh, a.compose(local), b.compose(local), mat)
+}
+
+priv fn portrait(mut s: bloodshot.Scene3D, f: Figure, sphere: bloodshot.MeshId, a: bloodshot.Transform3D, b: bloodshot.Transform3D) {
+    detail(mut s, f.head, a, b, tilt(at(0.008, 0.0, 0.0), 0.115).scaled(1.0, 1.0, 0.825), skin())
+    detail(mut s, sphere, a, b, tilt(at(0.096, -0.018, 0.0), 0.38).scaled(0.012, 0.021, 0.012), skin())
+    detail(mut s, f.cap, a, b, tilt(at(-0.012, 0.014, 0.0), 0.74).scaled(1.14, 1.0, 0.85), hair())
+    detail(mut s, sphere, a, b, at(-0.064, 0.005, 0.0).scaled(0.061, 0.093, 0.079), hair())
+    detail(mut s, sphere, a, b, tilt(at(-0.129, -0.042, 0.0), -0.39).scaled(0.056, 0.063, 0.066), hair())
+    for i in 0..2 {
+        let side = 2.0 * i.to_f32() - 1.0
+        detail(mut s, sphere, a, b, tilt(at(-0.024, 0.041, side * 0.065), 0.77).scaled(0.097, 0.03, 0.027), hair())
+        detail(mut s, sphere, a, b, at(-0.011, -0.021, side * 0.073).scaled(0.015, 0.023, 0.009), skin())
+        detail(mut s, sphere, a, b, at(-0.009, -0.045, side * 0.081).scaled(0.009, 0.012, 0.009), brass())
+    }
+}
+
+priv fn legs(mut s: bloodshot.Scene3D, f: Figure, sphere: bloodshot.MeshId, a: Leg, b: Leg) {
+    s.moving_instance(f.thigh, a.thigh, b.thigh, skin())
+    s.moving_instance(f.calf, a.calf, b.calf, skin())
+    let x = a.shoe
+    let y = b.shoe
+    detail(mut s, f.sole, x, y, at(0.111, 0.0, 0.0).scaled(0.069, 1.0, 0.044), leather())
+    detail(mut s, f.sole, x, y, at(-0.018, 0.0, 0.0).scaled(0.037, 1.85, 0.036), leather())
+    detail(mut s, f.shoe, x, y, at(0.062, 0.0, 0.0).scaled(1.0, 1.0, 0.402), leather())
+    detail(mut s, sphere, x, y, tilt(at(0.01, 0.05, 0.0), -0.23).scaled(0.068, 0.036, 0.044), leather())
+}
+
+priv fn arms(mut s: bloodshot.Scene3D, f: Figure, sphere: bloodshot.MeshId, a: Arm, b: Arm) {
+    s.moving_instance(f.upper, a.upper, b.upper, skin())
+    s.moving_instance(f.forearm, a.forearm, b.forearm, skin())
+    detail(mut s, sphere, a.hand, b.hand, at(0.0, -0.045, 0.0).scaled(0.034, 0.062, 0.022), skin())
+    detail(mut s, sphere, a.hand, b.hand, tilt(at(0.009, -0.102, 0.0), 0.23).scaled(0.026, 0.047, 0.016), skin())
+    detail(mut s, sphere, a.hand, b.hand, tilt(at(0.031, -0.054, 0.0), 0.42).scaled(0.014, 0.039, 0.014), skin())
+    detail(mut s, f.band, a.hand, b.hand, at(0.0, 0.025, 0.0).scaled(0.029, 0.011, 0.029), brass())
+}
+
+priv fn walk(mut s: bloodshot.Scene3D, f: Figure, sphere: bloodshot.MeshId, start: f32, end: f32) {
+    let a = pose(start)
+    let b = pose(end)
+    portrait(mut s, f, sphere, a.head, b.head)
+    detail(mut s, sphere, a.chest, b.chest, at(0.0, 0.517, 0.0).scaled(0.048, 0.12, 0.045), skin())
+    detail(mut s, sphere, a.chest, b.chest, at(0.0, 0.455, 0.0).scaled(0.076, 0.046, 0.123), skin())
+    detail(mut s, f.bodice, a.chest, b.chest, at(0.0, 0.0, 0.0).scaled(0.78, 1.0, 1.0), linen())
+    detail(mut s, f.band, a.chest, b.chest, at(0.0, 0.468, 0.0).scaled(0.094, 0.009, 0.128), matte(v(0.34, 0.045, 0.018)))
+    s.moving_instance(f.dress, a.skirt, b.skirt, linen())
+    detail(mut s, f.band, a.chest, b.chest, at(-0.005, 0.14, 0.0).scaled(0.118, 0.033, 0.142), matte(v(0.235, 0.032, 0.012)))
+    for i in 0..2 {
+        let side = 2.0 * i.to_f32() - 1.0
+        legs(mut s, f, sphere, leg(a, side), leg(b, side))
+        arms(mut s, f, sphere, arm(a, side), arm(b, side))
+    }
+}
