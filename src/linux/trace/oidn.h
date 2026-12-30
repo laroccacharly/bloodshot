@@ -14,5 +14,8 @@ bool pt_oidn_enabled(void);
 // using `e->guide` albedo and normal buffers. Fails loudly if CUDA OIDN is
 // unavailable rather than silently falling back to CPU denoising.
 const char *pt_oidn_denoise(Exposure *e, bool mist, bool allow_bypass);
+const char *pt_oidn_denoise_packed(Exposure *e, const void *color_f16, const void *albedo_f16,
+                                   const void *normal_f16, const float *alpha_f32,
+                                   const V4 *bypass_v4, bool allow_bypass);
 
 #pragma GCC visibility pop

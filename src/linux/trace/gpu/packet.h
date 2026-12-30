@@ -26,6 +26,7 @@ typedef struct TraceBuffers {
   uint32_t *mesh_words;
   size_t node_count,index_count,pose_word;
   struct PtAccel *accel;
+  struct GpuTemporal *temporal;
 } TraceBuffers;
 
 // Exact counts include the cached prefix and each posed mesh instance.

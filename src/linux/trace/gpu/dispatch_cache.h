@@ -13,10 +13,11 @@ enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64,
 #define RqOn (1ull<<30)
 #define RqSlices (1ull<<31)
 #define RqExact (1ull<<32)
+#define SplitOn (1ull<<33)
 typedef struct {
   uint64_t used;
   uint64_t key;
-  WGPUComputePipeline path,seed,bake;
+  WGPUComputePipeline path,seed,bake,guide;
 } Kernels;
 typedef struct {
   WGPUDevice device;
@@ -36,6 +37,7 @@ static void cache_clear(SharedCache *sc) {
     if (sc->cache[i].path) wgpuComputePipelineRelease(sc->cache[i].path);
     if (sc->cache[i].seed) wgpuComputePipelineRelease(sc->cache[i].seed);
     if (sc->cache[i].bake) wgpuComputePipelineRelease(sc->cache[i].bake);
+    if (sc->cache[i].guide) wgpuComputePipelineRelease(sc->cache[i].guide);
     sc->cache[i]=(Kernels){0};
   }
   bs_release(&sc->tables);
@@ -89,7 +91,10 @@ static void trace_buffers_clear(TraceBuffers *b) {
   bs_release(&b->result); bs_release(&b->read); bs_release(&b->aux);
   table_clear(&b->nodes); table_clear(&b->indices);
   table_clear(&b->vertices); table_clear(&b->atlas);
+  pt_accel_release(b->accel);
+  pt_temporal_release(b->temporal);
   free(b->roots);
+  free(b->mesh_words);
   *b=(TraceBuffers){0};
 }
 static void dispatch_release_tls(void) {
@@ -177,6 +182,7 @@ static uint64_t capability(const Exposure *e) {
       for (uint32_t i=0u;i<mc;i++) if (recs[i].flags&BS_MEDIUM_LIT) { key|=MedLitOn; break; }
     }
   }
+  if (c[BS_CAM_DENOISE_PASSES]!=0 && e->glossy!=NULL) key|=SplitOn;
   return key;
 }
 // A bounded LRU of entry points. A generic spatial PSO may include grid
@@ -184,7 +190,7 @@ static uint64_t capability(const Exposure *e) {
 static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
     "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa","Alpha","Dispersion","Holdout","EnvLinear","Prio"};
 static_assert((1u<<(sizeof wgsl_flags/sizeof wgsl_flags[0]))==Paged,"wgsl_flags must match Paged");
-static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool bake) {
+static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool bake,bool guide) {
   Kernels *p=sc->cache;
   for (unsigned i=0;i<Cache;i++) {
     Kernels *k=sc->cache+i;
@@ -195,12 +201,14 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
     if (p->path) wgpuComputePipelineRelease(p->path);
     if (p->seed) wgpuComputePipelineRelease(p->seed);
     if (p->bake) wgpuComputePipelineRelease(p->bake);
+    if (p->guide) wgpuComputePipelineRelease(p->guide);
     *p=(Kernels){.key=key};
   }
   p->used=++sc->stamp;
-  if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
+  if (!p->path || (seed && !p->seed) || (bake && !p->bake) || (guide && !p->guide)) {
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
-    const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
+    const char *media_hdr=key&MediaOn ? (key&SplitOn ? "const hasMedia=true;\nconst hasSplit=true;\n" : "const hasMedia=true;\nconst hasSplit=false;\n")
+                                      : (key&SplitOn ? "const hasMedia=false;\nconst hasSplit=true;\n" : "const hasMedia=false;\nconst hasSplit=false;\n");
     const char *rq_hdr=(key&RqSlices)
         ? "const hasRqSlices=true;\nconst hasRqExact=false;\n@group(0) @binding(14) var moverTlas:acceleration_structure;\nfn rqTraceMover(r:Ray,org:vec3f,t:f32,mask:u32,start:f32,end:f32,flags:u32,cmask:u32)->Hit {return rqTraceOne(moverTlas,r,org,t,mask,start,end,flags,cmask);}\n"
         : (key&RqExact)
@@ -244,11 +252,42 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
     memcpy(source+pos,med,medlen); pos+=medlen;
     memcpy(source+pos,trav,trlen); pos+=trlen;
     memcpy(source+pos,rq_hdr,rlen+1u);
-    WGPUComputePipeline (*build)(Compute *,const char *,const char *)=(key&RqOn) ? bs_wgsl_trusted : bs_wgsl;
-    bool ok=(p->path || (p->path=build(g,source,"trace"))!=NULL) &&
-            (!seed || p->seed || (p->seed=build(g,source,"seed"))!=NULL) &&
-            (!bake || p->bake || (p->bake=build(g,source,"bake"))!=NULL);
+    // Parse the combined WGSL once and create only the needed entry points.
+    WGPUShaderSourceWGSL wgsl=WGPU_SHADER_SOURCE_WGSL_INIT;
+    wgsl.code=(WGPUStringView){source,pos+rlen};
+    WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    md.nextInChain=&wgsl.chain;
+    bs_push(g);
+#ifdef WGPU_NATIVE_HAS_RAY_QUERY
+    WGPUShaderModule mod=(key&RqOn)
+        ? wgpuDeviceCreateShaderModuleTrusted(g->device,&md,
+              WGPUShaderRuntimeChecks_BoundsChecks|WGPUShaderRuntimeChecks_ForceLoopBounding)
+        : wgpuDeviceCreateShaderModule(g->device,&md);
+#else
+    WGPUShaderModule mod=wgpuDeviceCreateShaderModule(g->device,&md);
+#endif
     free(source);
+    if (!bs_pop(g) || !mod) {
+      if (mod) wgpuShaderModuleRelease(mod);
+      return NULL;
+    }
+    const char *names[4]={"trace","seed","bake","guide"};
+    bool want[4]={true,seed,bake,guide};
+    WGPUComputePipeline *outs[4]={&p->path,&p->seed,&p->bake,&p->guide};
+    bool ok=true;
+    for (unsigned i=0;ok && i<4u;i++) {
+      if (!want[i] || *outs[i]) continue;
+      WGPUComputePipelineDescriptor pd=WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+      pd.compute.module=mod;
+      pd.compute.entryPoint=(WGPUStringView){names[i],strlen(names[i])};
+      bs_push(g);
+      WGPUComputePipeline pipe=wgpuDeviceCreateComputePipeline(g->device,&pd);
+      if (!bs_pop(g) || !pipe) {
+        if (pipe) wgpuComputePipelineRelease(pipe);
+        ok=false;
+      } else *outs[i]=pipe;
+    }
+    wgpuShaderModuleRelease(mod);
     if (!ok) return NULL;
   }
   if (!sc->tables.size) {

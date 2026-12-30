@@ -36,6 +36,7 @@ const char *pt_accel_prepare(Compute *g, TraceBuffers *b, const World *w, Extras
   if (slices_out) *slices_out = 0;
   return "ray_query not compiled into this wgpu-native build";
 }
+void pt_accel_release(struct PtAccel *a) { (void)a; }
 
 #else
 
@@ -446,6 +447,12 @@ const char *pt_accel_prepare(Compute *g, TraceBuffers *b, const World *w, Extras
   if (mover_out) *mover_out = n_movers;
   if (slices_out) *slices_out = slices;
   return NULL;
+}
+
+void pt_accel_release(PtAccel *a) {
+  if (!a) return;
+  accel_clear_all(a);
+  free(a);
 }
 
 #endif

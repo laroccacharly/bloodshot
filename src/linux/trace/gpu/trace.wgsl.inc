@@ -34,7 +34,7 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     let p=vec2u(id.x,id.y+cam.origin);
     let i=id.y*cam.size.x+id.x;
     let seed=hash32(p.y*cam.size.x+p.x+u32(cam.history.x)*0x9e3779b9u);
-    let split=cam.quality.z>0. && (cam.mode&16u)==0u;
+    let split=hasSplit && cam.quality.z>0. && (cam.mode&16u)==0u;
     let strip=cam.size.x*cam.rows;
     let moff=select(strip,2u*strip,split);
     var pixel:Pixel;

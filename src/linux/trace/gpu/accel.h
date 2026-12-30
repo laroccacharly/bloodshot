@@ -15,5 +15,6 @@ bool pt_accel_eligible(const Compute *g, const World *w, const Layout *layout);
 // sliced-mover TLASes, appending bindings 12..14 to `extra`.
 const char *pt_accel_prepare(Compute *g, TraceBuffers *b, const World *w, Extras *extra,
                              unsigned *static_out, unsigned *mover_out, unsigned *slices_out);
+void pt_accel_release(struct PtAccel *a);
 
 #pragma GCC visibility pop

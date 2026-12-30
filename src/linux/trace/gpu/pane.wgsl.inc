@@ -54,6 +54,12 @@ fn visibilitySkipped(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32)->VisHi
     return visibilityMed(r,dist,time,first,skip,star,0u,0u);
 }
 fn visibilityMed(r:Ray,dist:f32,time:f32,first:f32,skip:u32,star:u32,within:u32,seed:u32)->VisHit {
+    if(!hasStar && !hasPane && !hasGlass && !hasMedium && skip==0u && within==0u) {
+        let end=dist*(1.-1./262144.);
+        let h=traverse(r,time,2u,first,end);
+        if(h.id==none) {return VisHit(vec3f(1),false,end);}
+        return VisHit();
+    }
     let toStar=hasStar && star!=none;
     let end=select(dist*(1.-1./262144.),far,toStar);
     var start=first;var trans=vec3f(1);var skipped=false;

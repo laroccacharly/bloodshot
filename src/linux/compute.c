@@ -475,15 +475,15 @@ bool bs_dispatch_inputs(Compute *gpu,WGPUCommandEncoder enc,WGPUComputePipeline 
 static void mapped(WGPUMapAsyncStatus status,WGPUStringView msg,void *ctx,void *) {
   finish(ctx,status==WGPUMapAsyncStatus_Success,msg,"wgpu readback failed: ");
 }
-bool bs_read_rect(Compute *g,WGPUCommandEncoder enc,Storage from,Storage staging,void *result,
+static const void *map_rect(Compute *g,WGPUCommandEncoder enc,Storage from,Storage staging,
                   size_t row_bytes,size_t x_off,size_t y_off,size_t copy_bytes,unsigned rows) {
-  if (!g || !g->device || !g->queue || is_lost(g) || !enc || !result || !rows || (copy_bytes&3) || (x_off&3) || (row_bytes&3) ||
-      copy_bytes>row_bytes || x_off>row_bytes-copy_bytes) return false;
-  if (copy_bytes && (size_t)rows>SIZE_MAX/copy_bytes) return false;
+  if (!g || !g->device || !g->queue || is_lost(g) || !enc || !rows || (copy_bytes&3) || (x_off&3) || (row_bytes&3) ||
+      copy_bytes>row_bytes || x_off>row_bytes-copy_bytes) return NULL;
+  if (copy_bytes && (size_t)rows>SIZE_MAX/copy_bytes) return NULL;
   size_t total=(size_t)rows*copy_bytes;
-  if (row_bytes && (y_off>SIZE_MAX-rows || y_off+rows>SIZE_MAX/row_bytes)) return false;
+  if (row_bytes && (y_off>SIZE_MAX-rows || y_off+rows>SIZE_MAX/row_bytes)) return NULL;
   if ((y_off+rows)*row_bytes>from.size || total>staging.size ||
-      (total && (!from.handle || !staging.handle))) return false;
+      (total && (!from.handle || !staging.handle))) return NULL;
   if (copy_bytes==row_bytes) {
     wgpuCommandEncoderCopyBufferToBuffer(enc,from.handle,y_off*row_bytes,staging.handle,0,total);
   } else if (total) {
@@ -494,7 +494,7 @@ bool bs_read_rect(Compute *g,WGPUCommandEncoder enc,Storage from,Storage staging
   WGPUCommandBuffer cb=wgpuCommandEncoderFinish(enc,NULL);
   if (!cb) {
     if (!g->error[0]) strcpy(g->error,"wgpu readback failed: cannot finish command encoder");
-    return false;
+    return NULL;
   }
   wgpuQueueSubmit(g->queue,1,&cb);
   wgpuCommandBufferRelease(cb);
@@ -507,19 +507,28 @@ bool bs_read_rect(Compute *g,WGPUCommandEncoder enc,Storage from,Storage staging
   wgpuBufferMapAsync(staging.handle,WGPUMapMode_Read,0,total,mc);
   if (!wait(&w)) {
     if (w.ok) wgpuBufferUnmap(staging.handle);
-    return false;
+    return NULL;
   }
   const uint8_t *p=wgpuBufferGetConstMappedRange(staging.handle,0,total);
-  if (p) {
-    uint8_t *dst=result;
-    if (copy_bytes==row_bytes) memcpy(dst+y_off*row_bytes,p,total);
-    else for (unsigned r=0;r<rows;r++)
-      memcpy(dst+(y_off+r)*row_bytes+x_off,p+(size_t)r*copy_bytes,copy_bytes);
-  } else if (!g->error[0]) {
-    strcpy(g->error,"wgpu readback failed: null mapped range");
-  }
+  if (p && !is_lost(g)) return p;
+  if (!p && !g->error[0]) strcpy(g->error,"wgpu readback failed: null mapped range");
   wgpuBufferUnmap(staging.handle);
-  return p!=NULL && !is_lost(g);
+  return NULL;
+}
+const void *bs_read_mapped(Compute *g,WGPUCommandEncoder enc,Storage from,Storage staging,size_t n) {
+  return map_rect(g,enc,from,staging,n,0,0,n,1);
+}
+bool bs_read_rect(Compute *g,WGPUCommandEncoder enc,Storage from,Storage staging,void *result,
+                  size_t row_bytes,size_t x_off,size_t y_off,size_t copy_bytes,unsigned rows) {
+  if (!result) return false;
+  const uint8_t *p=map_rect(g,enc,from,staging,row_bytes,x_off,y_off,copy_bytes,rows);
+  if (!p) return false;
+  uint8_t *dst=result;
+  if (copy_bytes==row_bytes) memcpy(dst+y_off*row_bytes,p,(size_t)rows*copy_bytes);
+  else for (unsigned r=0;r<rows;r++)
+    memcpy(dst+(y_off+r)*row_bytes+x_off,p+(size_t)r*copy_bytes,copy_bytes);
+  wgpuBufferUnmap(staging.handle);
+  return !is_lost(g);
 }
 bool bs_read(Compute *g,WGPUCommandEncoder enc,Storage from,Storage staging,void *result,size_t n) {
   return bs_read_rect(g,enc,from,staging,result,n,0,0,n,1);

@@ -399,9 +399,15 @@ fn emitted(id:u32,p:vec3f,dir:vec3f)->vec3f {
 fn propose(p:vec3f,ltP:vec3f,ltN:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     var low=0u;
     if(u<cam.envP || cam.envP==1.) {
-        var end=cam.skySize.x*cam.skySize.y;
+        var rlo=0u;var rhi=cam.skySize.y;
+        while(rlo+1u<rhi) {
+            let rmid=(rlo+rhi)>>1u;
+            if(cell(rmid*cam.skySize.x).w<=a) {rlo=rmid;} else {rhi=rmid;}
+        }
+        low=rlo*cam.skySize.x;
+        var end=low+cam.skySize.x;
         while(low+1u<end) {
-            let mid=(low+end)/2u;
+            let mid=(low+end)>>1u;
             if(cell(mid).w<=a) {low=mid;} else {end=mid;}
         }
         let c0=cell(low).w;let span=cell(low+1u).w-c0;

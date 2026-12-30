@@ -16,6 +16,7 @@ typedef struct {
   float fog_sun_inscatter,fog_anisotropy;
   uint32_t ext_base; // wgpu data[] word offset for (triplanar_scale, specular_aa) pairs (0 = none)
   V4 fog0,fog1;
+  V4 guide_eye_slope,guide_right,guide_up,guide_forward;
 } Batch;
 typedef struct {
   Material m;
@@ -28,5 +29,5 @@ typedef struct {
   float second,third;
   V4 worst,next;
 } Pixel;
-static_assert(sizeof(Batch)==512 && offsetof(Batch,light_tree)==356 && offsetof(Batch,sw)==360 && offsetof(Batch,backdrop)==376 && offsetof(Batch,domain)==432 && offsetof(Batch,fog0)==480);
+static_assert(sizeof(Batch)==576 && offsetof(Batch,light_tree)==356 && offsetof(Batch,sw)==360 && offsetof(Batch,backdrop)==376 && offsetof(Batch,domain)==432 && offsetof(Batch,fog0)==480);
 static_assert(sizeof(DrawPacket)==4*DrawWords+64 && sizeof(DrawPacket)==480 && sizeof(Pixel)==96);

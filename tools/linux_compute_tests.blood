@@ -185,6 +185,9 @@ bool bs_upload(Compute *g, Storage *b, const void *d, size_t n) {
 bool pt_reserve(Compute *g, Table *t, bool p, size_t n) {
   (void)g; (void)t; (void)p; (void)n; return true;
 }
+bool pt_reserve_usage(Compute *g, Table *t, bool p, size_t n, WGPUBufferUsage extra) {
+  (void)extra; return pt_reserve(g,t,p,n);
+}
 void pt_write(Compute *g, Table *t, size_t o, const void *d, size_t n) {
   (void)g; (void)t; (void)o; (void)d; (void)n;
 }
@@ -477,6 +480,10 @@ bool pt_reserve(Compute *g, Table *t, bool paged, size_t n) {
     g_idx_cap = t->capacity;
   }
   return true;
+}
+bool pt_reserve_usage(Compute *g, Table *t, bool paged, size_t n, WGPUBufferUsage extra) {
+  (void)extra;
+  return pt_reserve(g, t, paged, n);
 }
 void pt_write(Compute *g, Table *t, size_t o, const void *d, size_t n) {
   (void)g;

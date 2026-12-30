@@ -6,10 +6,12 @@
 #include "history.h"
 #include "oidn.h"
 #include "gpu/accel.h"
+#include "gpu/temporal.h"
 #include "../../mac/temporal_packet.h"
 
 static_assert((int)CameraWords==BsHistoryCameraWords && (int)DrawWords==BsHistoryDrawWords);
 #include "maps.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #ifndef _WIN32
 #include <time.h>
@@ -69,6 +71,46 @@ static Slot *lookup(History *h,const float *p,unsigned age,Slot *fallback,bool *
   h->used[choice]=++h->clock;
   return &h->slots[choice];
 }
+typedef struct {
+  const V4 *raw;
+  unsigned width;
+  atomic_bool bad;
+} FiniteJob;
+static void check_finite_row(void *ctx,unsigned y) {
+  FiniteJob *j=ctx;
+  if (atomic_load_explicit(&j->bad,memory_order_relaxed)) return;
+  const V4 *row=j->raw+(size_t)y*j->width;
+  for (unsigned x=0;x<j->width;x++) {
+    V4 v=row[x];
+    if (!finite3(v.xyz) || !isfinite(v.w)) {
+      atomic_store_explicit(&j->bad,true,memory_order_relaxed);
+      return;
+    }
+  }
+}
+static bool build_prior_view(const World *curr,const World *past,Slot *slot,unsigned height,PriorView *pv) {
+  unsigned n=curr->count;
+  PriorObject *objs=n ? malloc((size_t)n*sizeof(PriorObject)) : NULL;
+  if (n && !objs) return false;
+  for (unsigned id=0;id<n;id++) {
+    const Object *co=curr->objects+id,*po=past->objects+id;
+    Pose cp=at_time(co,.5f),pp=at_time(po,.5f);
+    bool same=!co->moves && !po->moves && memcmp(&co->open.b,&po->open.b,sizeof(Axes))==0;
+    Axes od=po->moves ? dual(pp.b) : po->dual;
+    Axes xf={
+      od.x*cp.b.x.x+od.y*cp.b.y.x+od.z*cp.b.z.x,
+      od.x*cp.b.x.y+od.y*cp.b.y.y+od.z*cp.b.z.y,
+      od.x*cp.b.x.z+od.y*cp.b.y.z+od.z*cp.b.z.z,
+    };
+    objs[id]=(PriorObject){.pose=pp,.normal_xform=xf,.same_basis=same};
+  }
+  *pv=(PriorView){
+    .slot=slot,.objects=objs,.exposure=past->c[BS_CAM_EXPOSURE],
+    .inv_h_slope=slot->lens.slope*2.f/(float)height,
+    .proj_scale=(float)height/(2.f*slot->lens.slope),.count=n,
+  };
+  return true;
+}
 static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool *has_matte,bool *has_groups,
                           double *guide_ms,double *raw_ms,double *filter_ms) {
   size_t n=(size_t)e.width*e.height;
@@ -87,8 +129,7 @@ static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool
   slot->lens=pt_lens(p,.5f);
   e.lens=pt_lens(p,0);
   e.output=slot->raw; e.guide=slot->guide;
-  Merge pin={.e=&e,.current=slot};
-  bs_rows(e.height,pt_guide_row,&pin);
+  e.slot=slot;
   if (!h->budget || h->scratch_cap<n) {
     uint32_t *nb=malloc(n*sizeof(uint32_t));
     if (!nb) { discard(slot); return "cannot allocate temporal budgets"; }
@@ -99,16 +140,7 @@ static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool
       h->scratch_cap=n;
     }
   }
-  uint32_t *budget=h->budget;
-  if (p[BS_CAM_OPAQUE_SPP]==0.f && p[BS_CAM_EDGE_BUDGET]==0.f) {
-    uint32_t spp=(uint32_t)p[BS_CAM_SPP];
-    for (size_t j=0;j<n;j++) budget[j]=spp;
-  } else {
-    for (unsigned y=0;y<e.height;y++)
-      for (unsigned x=0;x<e.width;x++)
-      budget[y*e.width+x]=pt_pixel_budget(&e,x,y);
-  }
-  e.budget=budget;
+  e.budget=h->budget;
   double t1=log_info ? hist_now_ms() : 0.0;
   const char *err=pt_raw(s,&e);
   if (err) { discard(slot); return err; }
@@ -125,15 +157,17 @@ static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool
     pt_filter(&e,tmp);
   }
   double t3=log_info ? hist_now_ms() : 0.0;
-  if (log_info) { *guide_ms+=t1-t0; *raw_ms+=t2-t1; *filter_ms+=t3-t2; }
-  for (size_t j=0;j<n;j++) {
-    V4 v=slot->raw[j];
-    if (!finite3(v.xyz) || !isfinite(v.w)) { discard(slot); return "non-finite Scene3D history"; }
-  }
+  if (log_info) { *guide_ms+=t1-t0+e.guide_ms; *raw_ms+=t2-t1-e.guide_ms; *filter_ms+=t3-t2; }
+  FiniteJob fj={.raw=slot->raw,.width=e.width,.bad=false};
+  bs_rows(e.height,check_finite_row,&fj);
+  if (atomic_load_explicit(&fj.bad,memory_order_relaxed)) { discard(slot); return "non-finite Scene3D history"; }
   memcpy(slot->key,p,4ull*s->stride);
   return NULL;
 }
 const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
+  bool gpu_handled=false;
+  const char *gpu_err=pt_gpu_temporal(s,e,&gpu_handled);
+  if (gpu_err || gpu_handled) return gpu_err;
   if (!s->history) s->history=calloc(1,sizeof(History));
   History *h=s->history;
   if (!h) return "cannot allocate Scene3D timeline";
@@ -171,19 +205,38 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
   const bool log_info=getenv("BLOODSHOT_GPU_INFO")!=NULL;
   double guide_ms=0.0,raw_ms=0.0,filter_ms=0.0,proj_ms=0.0;
   Slot now={0},prior={0};
+  PriorView cached[PriorLimit]={0};
+  unsigned n_cached=0;
   bool hit;
   Slot *source=lookup(h,p,0,&now,&hit);
-  Merge m={.e=e,.current=source};
+  const bool oidn=pt_oidn_enabled();
   const char *err=NULL;
   unsigned hits=0,reads=0;
   if (hit && !e->media && !e->matte && !e->groups) hits++;
   else if ((err=record(s,h,*e,tmp,source,&e->has_matte,&e->has_groups,
                        log_info ? &guide_ms : NULL,log_info ? &raw_ms : NULL,log_info ? &filter_ms : NULL))) goto done;
   reads++;
-  memcpy(e->output,source->raw,n*sizeof(V4));
-  if (e->guide) memcpy(e->guide,source->guide,n*sizeof(Guide));
-  if (!count) goto done;
-  if (!h->mass || h->scratch_cap<n) {
+  unsigned age=1;
+  for (;age<=count && age<h->span;age++) {
+    const float *past=p+age*h->stride;
+    if (!bs_history_compatible(p,past,e->world->count,!!e->world->fire)) { age=count+1; break; }
+    World w;
+    err=pt_world(&w,s,past);
+    if (err) { pt_release(&w); goto done; }
+    Exposure old=*e; old.world=&w; old.media=NULL; old.matte=NULL; old.groups=NULL;
+    Slot *ps=lookup(h,past,age,&prior,&hit);
+    if (hit) hits++;
+    else err=record(s,h,old,tmp,ps,NULL,NULL,
+                    log_info ? &guide_ms : NULL,log_info ? &raw_ms : NULL,log_info ? &filter_ms : NULL);
+    if (!err && !build_prior_view(e->world,&w,ps,e->height,&cached[n_cached]))
+      err="cannot allocate temporal prior poses";
+    pt_release(&w);
+    if (err) goto done;
+    n_cached++;
+    reads++;
+  }
+  bool has_tail=age<=count && bs_history_compatible(p,p+age*h->stride,e->world->count,!!e->world->fire);
+  if (has_tail && (!h->mass || h->scratch_cap<n)) {
     float *nm=malloc(n*sizeof(float));
     if (!nm) { err="cannot allocate Scene3D sample weights"; goto done; }
     free(h->mass); h->mass=nm;
@@ -193,33 +246,50 @@ const char *pt_temporal(Scene *s,Exposure *e,V4 *tmp) {
       h->scratch_cap=n;
     }
   }
-  m.mass=h->mass;
-  for (size_t i=0;i<n;i++)
-    m.mass[i]=1;
-  for (unsigned age=1;age<=count;age++) {
-    const float *past=p+age*h->stride;
-    if (!bs_history_compatible(p,past,e->world->count,!!e->world->fire)) break;
-    World w;
-    err=pt_world(&w,s,past);
-    if (err) { pt_release(&w); goto done; }
-    Exposure old=*e; old.world=&w; old.media=NULL; old.matte=NULL; old.groups=NULL;
-    m.past=&w;
-    m.prior=lookup(h,past,age,&prior,&hit);
-    if (hit) hits++;
-    else err=record(s,h,old,tmp,m.prior,NULL,NULL,
-                    log_info ? &guide_ms : NULL,log_info ? &raw_ms : NULL,log_info ? &filter_ms : NULL);
+  {
     double tp0=log_info ? hist_now_ms() : 0.0;
-    if (!err) bs_rows(e->height,pt_project_row,&m);
-    if (log_info) proj_ms+=hist_now_ms()-tp0;
-    pt_release(&w);
-    if (err) goto done;
-    reads++;
+    Merge m={
+      .e=e,.current=source,.priors=cached,.prior_count=n_cached,
+      .mass=has_tail ? h->mass : NULL,.oidn=oidn,
+      .finalize=!has_tail,.copy_guide=true,.init_output=true,
+    };
+    bs_rows(e->height,pt_merge_row,&m);
+    if (log_info && n_cached) proj_ms+=hist_now_ms()-tp0;
   }
-  for (size_t i=0;i<n;i++) if (m.mass[i]>1) {
-    e->output[i]/=m.mass[i];
-    e->output[i].w/=m.mass[i];
+  if (has_tail) {
+    for (;age<=count;age++) {
+      const float *past=p+age*h->stride;
+      if (!bs_history_compatible(p,past,e->world->count,!!e->world->fire)) break;
+      World w;
+      err=pt_world(&w,s,past);
+      if (err) { pt_release(&w); goto done; }
+      Exposure old=*e; old.world=&w; old.media=NULL; old.matte=NULL; old.groups=NULL;
+      Slot *ps=lookup(h,past,age,&prior,&hit);
+      if (hit) hits++;
+      else err=record(s,h,old,tmp,ps,NULL,NULL,
+                      log_info ? &guide_ms : NULL,log_info ? &raw_ms : NULL,log_info ? &filter_ms : NULL);
+      PriorView tail={0};
+      if (!err && !build_prior_view(e->world,&w,ps,e->height,&tail))
+        err="cannot allocate temporal prior poses";
+      pt_release(&w);
+      if (err) { free(tail.objects); goto done; }
+      double tp0=log_info ? hist_now_ms() : 0.0;
+      Merge m={
+        .e=e,.current=source,.priors=&tail,.prior_count=1,.mass=h->mass,.oidn=oidn,
+        .finalize=false,.copy_guide=false,.init_output=false,
+      };
+      bs_rows(e->height,pt_merge_row,&m);
+      if (log_info) proj_ms+=hist_now_ms()-tp0;
+      free(tail.objects);
+      reads++;
+    }
+    for (size_t i=0;i<n;i++) if (h->mass[i]>1) {
+      e->output[i]/=h->mass[i];
+      e->output[i].w/=h->mass[i];
+    }
   }
 done:
+  for (unsigned k=0;k<n_cached;k++) free(cached[k].objects);
   discard(&now); discard(&prior);
   if (!err && log_info)
     fprintf(stderr,"trace: temporal f%u %u prior, %u/%u hits, %zu B/slot, %u resident limit "

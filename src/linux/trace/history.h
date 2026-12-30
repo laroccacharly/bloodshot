@@ -9,7 +9,7 @@ typedef struct {
   unsigned target,kind;
   float visibility,flux;
 } Echo;
-typedef struct {
+typedef struct Slot {
   float *key;
   V4 *raw;
   Guide *guide;
@@ -17,16 +17,28 @@ typedef struct {
   Lens lens;
 } Slot;
 typedef struct {
+  Pose pose;
+  Axes normal_xform;
+  bool same_basis;
+} PriorObject;
+typedef struct {
+  Slot *slot;
+  PriorObject *objects;
+  float exposure,inv_h_slope,proj_scale;
+  unsigned count;
+} PriorView;
+typedef struct {
   Exposure *e;
-  Slot *current,*prior;
-  const World *past;
+  Slot *current;
+  const PriorView *priors;
+  unsigned prior_count;
   float *mass;
+  bool oidn,finalize,copy_guide,init_output;
 } Merge;
 
 #pragma GCC visibility push(hidden)
 const char *pt_raw(Scene *s,Exposure *e);
 const char *pt_temporal(Scene *s,Exposure *e,V4 *temp);
-uint32_t pt_pixel_budget(const Exposure *e,unsigned x,unsigned y);
-void pt_guide_row(void *ctx,unsigned y);
-void pt_project_row(void *ctx,unsigned y);
+void pt_guides(Exposure *e,bool prepared);
+void pt_merge_row(void *ctx,unsigned y);
 #pragma GCC visibility pop

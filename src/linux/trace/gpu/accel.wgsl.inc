@@ -27,6 +27,7 @@ fn rqTraceOne(as_tlas:acceleration_structure,r:Ray,org:vec3f,t:f32,mask:u32,star
         let c=rayQueryGetCommittedIntersection(&rq);
         if(c.kind==0u) {break;}
         let id=c.instance_custom_data;
+        if(mask==2u && c.t>=1.e-2) {return Hit(c.t,vec2f(0),id,0u);}
         let ix=rqMap[rqMap[12u+id]+c.primitive_index];
         if(c.t>=1.e-2) {return Hit(c.t,c.barycentrics,id,ix);}
         let dist=rqPlaneT(c.world_to_object,ix,org,r.d,c.t);
@@ -134,4 +135,14 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
         }
     }
     return h;
+}
+// Find nearest primary hit via hardware ray_query, then resolve any equal-depth
+// coplanar ties in authored order over a thin slab around h0.t.
+fn guidePrimary(r:Ray)->Hit {
+    let h0=traverse(r,.5,1u,0.,far);
+    if(h0.id==none) {return h0;}
+    let eps=max(1.e-5,h0.t*1.e-5);
+    let sw=traverseSw(r,.5,1u,max(0.,h0.t-eps),h0.t+eps);
+    if(sw.id!=none) {return sw;}
+    return h0;
 }

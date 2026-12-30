@@ -50,6 +50,8 @@ bool bs_dispatch_mask(Compute *gpu,WGPUCommandEncoder enc,WGPUComputePipeline pi
                       const Binding *args,unsigned mask,unsigned nx,unsigned ny,unsigned nz);
 bool bs_dispatch_inputs(Compute *gpu,WGPUCommandEncoder enc,WGPUComputePipeline pipe,
                         const Binding *args,unsigned mask,const Extras *extra,unsigned nx,unsigned ny,unsigned nz);
+// The caller must unmap staging.handle after consuming a non-null result.
+const void *bs_read_mapped(Compute *gpu,WGPUCommandEncoder enc,Storage from,Storage staging,size_t n);
 bool bs_read(Compute *gpu,WGPUCommandEncoder enc,Storage from,Storage staging,void *result,size_t n);
 bool bs_read_rect(Compute *gpu,WGPUCommandEncoder enc,Storage from,Storage staging,void *result,
                   size_t row_bytes,size_t x_off,size_t y_off,size_t copy_bytes,unsigned rows);

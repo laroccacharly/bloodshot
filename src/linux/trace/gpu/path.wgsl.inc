@@ -28,7 +28,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
     if(hasAlpha) {covKey=hash32(n0.seed+n0.sample*0x85ebca6bu);}
     var n=n0;
     var sample=Sample(vec3f(0),vec3f(0),none,vec4f(0,0,0,60000),vec4f(1,1,1,-1),0.,0.,vec3f(0),vec3f(0),vec3f(0));
-    let split=cam.quality.z>0. && (cam.mode&16u)==0u;
+    let split=hasSplit && cam.quality.z>0. && (cam.mode&16u)==0u;
     var diffPart=vec3f(0);
     var sumAfter0=vec3f(0);
     var r=primary(lens0,p,n);
@@ -64,9 +64,9 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
     var splitWeight=vec3f(0);
     var splitWidth=0.;
     var splitMask=4u;
-    for(var branch=0u;branch<2u;branch++) {
+    for(var branch=0u;branch<select(1u,2u,hasGlass);branch++) {
     if(branch==1u) {
-        if(!splitActive) {break;}
+        if(!hasGlass || !splitActive) {break;}
         r=splitRay;weight=splitWeight;mask=splitMask;width=splitWidth;
         spread=2.*lens0.slope/f32(cam.size.y);minAlpha=0.;pdf=0.;lastDist=0.;lambda=0.;start=0.;
         lastGloss=vec3f(1);fireShare=vec3f(1);fogDist=0.;fogOp=0.;

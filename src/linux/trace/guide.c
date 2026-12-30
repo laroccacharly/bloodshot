@@ -103,10 +103,9 @@ static Guide pinpoint(const Exposure *e,Ray r,Lens l,Hit h,Echo *b) {
   }
   return g;
 }
-void pt_guide_row(void *ctx,unsigned y) {
-  Merge *m=ctx;
-  const Exposure *e=m->e;
-  Slot *slot=m->current;
+static void guide_row(void *ctx,unsigned y) {
+  const Exposure *e=ctx;
+  Slot *slot=e->slot;
   Lens l=slot->lens;
   for (unsigned x=0;x<e->width;x++) {
     unsigned p=y*e->width+x;
@@ -120,7 +119,7 @@ void pt_guide_row(void *ctx,unsigned y) {
 }
 // Decide the budget without consulting jittered samples. Conditioning a
 // change of sample count on their visibility biases the final coverage.
-uint32_t pt_pixel_budget(const Exposure *e,unsigned x,unsigned y) {
+static uint32_t pixel_budget(const Exposure *e,unsigned x,unsigned y) {
   const float *c=e->world->c;
   unsigned w=e->width,p=w*y+x;
   const Guide g=e->guide[p];
@@ -137,4 +136,21 @@ uint32_t pt_pixel_budget(const Exposure *e,unsigned x,unsigned y) {
     }
   }
   return n;
+}
+static void budget_row(void *ctx,unsigned y) {
+  Exposure *e=ctx;
+  for (unsigned x=0;x<e->width;x++)
+    e->budget[y*e->width+x]=pixel_budget(e,x,y);
+}
+// All rows must be ready before edge classification, including strip seams.
+void pt_guides(Exposure *e,bool prepared) {
+  if (!prepared) bs_rows(e->height,guide_row,e);
+  const float *c=e->world->c;
+  if (c[BS_CAM_OPAQUE_SPP] || c[BS_CAM_EDGE_BUDGET]) {
+    bs_rows(e->height,budget_row,e);
+  } else {
+    uint32_t spp=(uint32_t)c[BS_CAM_SPP];
+    size_t n=(size_t)e->width*e->height;
+    for (size_t j=0;j<n;j++) e->budget[j]=spp;
+  }
 }

@@ -139,7 +139,10 @@ typedef struct {
   bool has_matte;
   PtLightGroups *groups;
   bool has_groups;
-  const uint32_t *budget;
+  uint32_t *budget;
+  struct Slot *slot;
+  double guide_ms;
+  bool allow_gpu_temporal,oidn_done;
   struct Reservoir *di;
   unsigned fields;
   struct Probe *grid;

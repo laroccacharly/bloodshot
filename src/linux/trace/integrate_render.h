@@ -1,6 +1,9 @@
 // Private frame-dispatch and plate-render entry points (pt_raw, pt_render) for
 // integrate.c. Included solely by src/linux/trace/integrate.c after pixels().
 #pragma once
+#include <stdatomic.h>
+
+static inline double pt_render_now_ms(void);
 
 // Split short, wide regions into horizontal spans so bs_rows (capped at 32
 // workers) does not leave cores idle on 1-row or few-row crops. Each pixel's
@@ -15,7 +18,6 @@ static void trace_span(void *ptr,unsigned idx) {
   unsigned x1=end-x0<PtSpanPixels ? end : x0+PtSpanPixels;
   if (j->simple) direct_range(e,y,x0,x1); else full_range(e,y,x0,x1);
 }
-
 const char *pt_raw(Scene *s,Exposure *e) {
   bool dispatched=false;
   e->has_glossy=false;
@@ -24,6 +26,11 @@ const char *pt_raw(Scene *s,Exposure *e) {
   const char *err=pt_gpu(s,e,&dispatched);
   if (dispatched) plate_roi_reset(e);
   if (!err && !dispatched) {
+    if (e->slot) {
+      double start=getenv("BLOODSHOT_GPU_INFO") ? pt_render_now_ms() : 0.;
+      pt_guides(e,false);
+      if (start) e->guide_ms=pt_render_now_ms()-start;
+    }
     if (!(e->control&Generic)) pt_specialize(e->world);
     err=pt_bake(e);
     if (!err) err=pt_seed_di(e);
@@ -54,6 +61,29 @@ static inline double pt_render_now_ms(void) {
 #else
   return 0.0;
 #endif
+}
+typedef struct {
+  const V4 *src;
+  float *dst;
+  unsigned width;
+  _Atomic bool bad;
+} PlateCopyJob;
+static void plate_copy_row(void *ctx,unsigned y) {
+  PlateCopyJob *j=ctx;
+  if (atomic_load_explicit(&j->bad,memory_order_relaxed)) return;
+  const V4 *in=j->src+(size_t)y*j->width;
+  float *out=j->dst+(size_t)y*j->width*4u;
+  for (unsigned x=0;x<j->width;x++) {
+    V4 v=in[x];
+    if (!finite3(v.xyz) || !isfinite(v.w)) {
+      atomic_store_explicit(&j->bad,true,memory_order_relaxed);
+      return;
+    }
+    out[4u*x+0u]=bound(v[0],0,65000);
+    out[4u*x+1u]=bound(v[1],0,65000);
+    out[4u*x+2u]=bound(v[2],0,65000);
+    out[4u*x+3u]=bound(v[3],0,65000);
+  }
 }
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out) {
   if (!w || !h || (uint64_t)w*h>33554432 || !out) return "invalid Scene3D dimensions";
@@ -140,6 +170,9 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
   e.lens=pt_lens(c,0);
   plate_resolve_roi(&e,&world,c);
+  e.allow_gpu_temporal=use_oidn && !aov.mask && !s->reveal.mode && !c[BS_CAM_PHOTONS] &&
+                       !world.med_tlas_nulls && !world.med_analytic &&
+                       !pt_mediums_is_lit(world.mediums) && !world.fire;
   double rt1=log_info ? pt_render_now_ms() : 0.0;
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
@@ -147,12 +180,14 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   uint32_t tick=(uint32_t)c[BS_CAM_SAMPLE_TICK];
   if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
   if (use_oidn) {
-    if ((error=pt_photons(&e))) goto done;
-    bool mist=pt_mediums_is_lit(world.mediums) || world.fire!=NULL;
-    float min_spp=c[BS_CAM_OPAQUE_SPP]>0 ? lo(c[BS_CAM_SPP],c[BS_CAM_OPAQUE_SPP]) : c[BS_CAM_SPP];
-    if (c[BS_CAM_ADAPTIVE_ERROR]>0) min_spp=lo(min_spp,c[BS_CAM_MIN_SPP]);
-    bool allow_bypass=min_spp>=2.f && !mist && !world.med_tlas_nulls && !world.med_analytic;
-    if ((error=pt_oidn_denoise(&e,mist,allow_bypass))) goto done;
+    if (!e.oidn_done) {
+      if ((error=pt_photons(&e))) goto done;
+      bool mist=pt_mediums_is_lit(world.mediums) || world.fire!=NULL;
+      float min_spp=c[BS_CAM_OPAQUE_SPP]>0 ? lo(c[BS_CAM_SPP],c[BS_CAM_OPAQUE_SPP]) : c[BS_CAM_SPP];
+      if (c[BS_CAM_ADAPTIVE_ERROR]>0) min_spp=lo(min_spp,c[BS_CAM_MIN_SPP]);
+      bool allow_bypass=min_spp>=2.f && !mist && !world.med_tlas_nulls && !world.med_analytic;
+      if ((error=pt_oidn_denoise(&e,mist,allow_bypass))) goto done;
+    }
     if ((error=pt_shafts(&e))) goto done;
   } else {
     if (filter_here) pt_filter(&e,tmp);
@@ -162,12 +197,10 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if ((aov.mask&(PtAovMedia|PtAovMatte|PtAovLightGroups)) && (error=pt_aov_write(&aov,PtAovMedia|PtAovMatte|PtAovLightGroups,&e,tick))) goto done;
   if (s->reveal.mode) pt_reveal_apply(&e,&s->reveal);
   double rt3=log_info ? pt_render_now_ms() : 0.0;
-  for (size_t j=0;j<n;j++) {
-    V4 v=e.output[j];
-    if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }
-    for (int k=0;k<4;k++)
-      out[4*j+k]=bound(v[k],0,65000);
-  }
+  PlateCopyJob cj={.src=e.output,.dst=out,.width=w,.bad=false};
+  if (n>=16384u && h>=4u) bs_rows(h,plate_copy_row,&cj);
+  else for (unsigned y=0;y<h;y++) plate_copy_row(&cj,y);
+  if (atomic_load_explicit(&cj.bad,memory_order_relaxed)) { error="non-finite Scene3D sample"; goto done; }
   if (log_info) {
     double rt4=pt_render_now_ms();
     fprintf(stderr,"trace: plate %ux%u total=%.1f ms (setup=%.1f, trace=%.1f, post=%.1f, copy=%.1f)\n",

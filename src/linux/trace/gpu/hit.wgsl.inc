@@ -74,9 +74,12 @@ fn pose(id:u32,t:f32)->Pose {
 fn inverseDirection(d:vec3f)->vec3f {
     return 1./select(vec3f(1.e-30),d,abs(d)>vec3f(1.e-30));
 }
-fn overlaps(b:Node,o:vec3f,inv:vec3f,end:f32)->bool {
+fn overlapsRange(b:Node,o:vec3f,inv:vec3f,start:f32,end:f32)->bool {
     let p=(b.low-o)*inv;let q=(b.high-o)*inv;
-    return max(0.,peak(min(p,q)))<=min(end,-peak(-max(p,q)))*1.0000004;
+    return max(start,peak(min(p,q)))<=min(end,-peak(-max(p,q)))*1.0000004;
+}
+fn overlaps(b:Node,o:vec3f,inv:vec3f,end:f32)->bool {
+    return overlapsRange(b,o,inv,0.,end);
 }
 // Canonical endpoint order keeps shared edges strictly antisymmetric under FMA.
 fn wtEdge(p:vec2f,q:vec2f)->f32 {
@@ -151,7 +154,7 @@ fn traverseSw(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
     var i=cam.top;
     while (i!=none) {
         let a=nodeAt(i);
-        if(!overlaps(a,r.o,inv,h.t)) {i=a.escape; continue;}
+        if(!overlapsRange(a,r.o,inv,start,h.t)) {i=a.escape; continue;}
         if(a.list==none) {i++;continue;}
         i=a.escape;
         let n=indexAt(a.list);
@@ -177,7 +180,7 @@ fn traverseSw(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
             var k=objects[id].mesh;
             while(k!=none) {
                 let b=nodeAt(k);
-                if(!overlaps(b,o,invD,h.t)) {k=b.escape;continue;}
+                if(!overlapsRange(b,o,invD,start,h.t)) {k=b.escape;continue;}
                 if(b.list==none) {k++;continue;}
                 k=b.escape;
                 let count=indexAt(b.list);
